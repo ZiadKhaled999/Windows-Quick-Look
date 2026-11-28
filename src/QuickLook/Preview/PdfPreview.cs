@@ -8,6 +8,7 @@ using Windows.Data.Pdf;
 using Windows.Storage;
 using Windows.Storage.Streams;
 using QuickLook.Preview;
+using QuickLook.Core;
 
 namespace QuickLook.Preview;
 
@@ -18,7 +19,7 @@ public sealed class PdfPreview : IPreviewHost
 
     public async Task LoadAsync(PreviewRequest request, CancellationToken ct)
     {
-        var file = await StorageFile.GetFileFromPathAsync(request.Path);
+        var file = await StorageFile.GetFileFromPathAsync(request.FullPath);
         var doc = await PdfDocument.LoadFromFileAsync(file);
         if (doc.PageCount == 0) return;
         var page = doc.GetPage(0);

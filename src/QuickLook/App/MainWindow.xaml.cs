@@ -1,6 +1,6 @@
 using Microsoft.UI.Xaml;
 
-namespace QuickLook.App;
+namespace QuickLook;
 
 public sealed partial class MainWindow : Window
 {

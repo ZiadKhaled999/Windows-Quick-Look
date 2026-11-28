@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using QuickLook.Preview;
+using QuickLook.Core;
 
 namespace QuickLook.Preview;
 
@@ -17,7 +18,7 @@ public sealed class OfficePreview : IPreviewHost
 
     public async Task LoadAsync(PreviewRequest request, CancellationToken ct)
     {
-        var text = await Task.Run(() => Extract(request.Path), ct);
+        var text = await Task.Run(() => Extract(request.FullPath), ct);
         await Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().EnqueueAsync(() =>
         {
             _block = new TextBlock { Text = text, TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap };

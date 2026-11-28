@@ -3,7 +3,7 @@ using QuickLook.Core;
 using QuickLook.Preview;
 using QuickLook.Services;
 
-namespace QuickLook.App;
+namespace QuickLook;
 
 public partial class App : Application
 {
@@ -25,7 +25,7 @@ public partial class App : Application
     private static IPreviewHost CreatePreview(PreviewRequest req)
     {
         if (req.IsFolder) return new FolderPreview();
-        var ext = System.IO.Path.GetExtension(req.Path).ToLowerInvariant();
+        var ext = System.IO.Path.GetExtension(req.FullPath).ToLowerInvariant();
         return ext switch
         {
             ".md" or ".markdown" => new MarkdownPreview(),
@@ -33,7 +33,7 @@ public partial class App : Application
             ".docx" or ".xlsx" or ".pptx" or ".odt" or ".ods" or ".odp" or ".rtf" or ".epub" => new OfficePreview(),
             ".png" or ".jpg" or ".jpeg" or ".gif" or ".bmp" or ".tif" or ".tiff" or ".ico" or ".webp" or ".avif" => new ImagePreview(),
             ".mp4" or ".mkv" or ".avi" or ".mov" or ".mp3" or ".wav" or ".flac" or ".m4a" => new MediaPreview(),
-            _ when IsText(req.Path) => new TextPreview(),
+            _ when IsText(req.FullPath) => new TextPreview(),
             _ => new PropertiesPreview(),
         };
     }

@@ -14,7 +14,7 @@ public class Program
             var context = new Microsoft.UI.Dispatching.DispatcherQueueSynchronizationContext(
                 Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread());
             System.Threading.SynchronizationContext.SetSynchronizationContext(context);
-            _ = new App.App();
+            _ = new App();
         });
     }
 }

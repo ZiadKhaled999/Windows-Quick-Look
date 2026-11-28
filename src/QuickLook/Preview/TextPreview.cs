@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using QuickLook.Preview;
+using QuickLook.Core;
 
 namespace QuickLook.Preview;
 
@@ -19,7 +20,7 @@ public sealed class TextPreview : IPreviewHost
     {
         var bytes = await Task.Run(() =>
         {
-            using var fs = new FileStream(request.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var fs = new FileStream(request.FullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             var len = Math.Min((int)fs.Length, CapBytes);
             var buf = new byte[len];
             fs.ReadExactly(buf, 0, len);

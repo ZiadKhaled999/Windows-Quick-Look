@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
 using QuickLook.Preview;
+using QuickLook.Core;
 
 namespace QuickLook.Preview;
 
@@ -16,7 +17,7 @@ public sealed class ImagePreview : IPreviewHost
     public async Task LoadAsync(PreviewRequest request, CancellationToken ct)
     {
         var bitmap = new BitmapImage();
-        await Task.Run(() => bitmap.UriSource = new Uri(request.Path), ct);
+        await Task.Run(() => bitmap.UriSource = new Uri(request.FullPath), ct);
         await Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().EnqueueAsync(() =>
         {
             _image = new Image { Source = bitmap, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform };

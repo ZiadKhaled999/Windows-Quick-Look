@@ -46,12 +46,10 @@ jobs:
         run: |
           dotnet build ${{ env.PROJECT_PATH }} `
             -c ${{ matrix.configuration }} `
-            -r win-x64 `
             --no-restore `
             -p:Platform=x64 `
             -p:WindowsAppSDKSelfContained=true `
-            -p:WindowsPackageType=None `
-            -p:PublishReadyToRun=true
+            -p:WindowsPackageType=None
 
       - name: Publish (unpackaged, self-contained)
         run: |

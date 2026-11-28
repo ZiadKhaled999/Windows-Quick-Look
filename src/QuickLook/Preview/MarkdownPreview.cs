@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Web.WebView2.Core;
 using QuickLook.Preview;
+using QuickLook.Core;
 
 namespace QuickLook.Preview;
 
@@ -16,11 +17,11 @@ public sealed class MarkdownPreview : IPreviewHost
 
     public async Task LoadAsync(PreviewRequest request, CancellationToken ct)
     {
-        var md = await Task.Run(() => File.ReadAllText(request.Path), ct);
+        var md = await Task.Run(() => File.ReadAllText(request.FullPath), ct);
         ct.ThrowIfCancellationRequested();
         var pipeline = new MarkdownPipelineBuilder().UseAdvancedExtensions().Build();
         var html = Markdown.ToHtml(md, pipeline);
-        var dir = Path.GetDirectoryName(request.Path) ?? string.Empty;
+        var dir = Path.GetDirectoryName(request.FullPath) ?? string.Empty;
         var full = $"<html><head><meta charset='utf-8'></head><body>{html}</body></html>";
 
         await Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().EnqueueAsync(async () =>
