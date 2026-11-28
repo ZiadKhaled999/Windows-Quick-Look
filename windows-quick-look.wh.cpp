@@ -469,7 +469,6 @@ struct PanelState {
     HWND mediaVideoWnd = nullptr;
     // HTML / Markdown preview via an embedded WebBrowser control.
     bool htmlPreview = false;
-    IOleObject* htmlOle = nullptr;
     // Font preview.
     bool fontPreview = false;
     std::wstring fontResourcePath;
@@ -3422,11 +3421,6 @@ static void ClearHtmlPreview(PanelState* state) {
         state->htmlBrowser->Release();
         state->htmlBrowser = nullptr;
     }
-    if (state->htmlOle) {
-        state->htmlOle->Close(OLECLOSE_NOSAVE);
-        state->htmlOle->Release();
-        state->htmlOle = nullptr;
-    }
     if (state->htmlWindow && IsWindow(state->htmlWindow)) {
         DestroyWindow(state->htmlWindow);
     }
@@ -4627,8 +4621,7 @@ static void DrawFontPreview(HDC dc, PanelState* state, UINT dpi,
 
 static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
                              const RECT& body) {
-    if (state->mediaHandler) {
-        // The PDF preview handler paints into its own child window.
+    if (state->mediaHandler || state->htmlPreview) {
         return;
     }
     COLORREF background = state->background != CLR_INVALID
@@ -5319,45 +5312,41 @@ static bool StartHtmlPreview(PanelState* state, const std::wstring& url) {
     if (!state || !state->panel || !IsWindow(state->panel)) return false;
     ClearHtmlPreview(state);
     state->htmlPreview = true;
-    IOleObject* ole = nullptr;
+    IWebBrowser2* browser = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_WebBrowser, nullptr, CLSCTX_INPROC_SERVER,
-                                  IID_IOleObject, (void**)&ole);
-    if (FAILED(hr) || !ole) {
+                                  IID_IWebBrowser2, (void**)&browser);
+    if (FAILED(hr) || !browser) {
         state->htmlPreview = false;
         return false;
     }
-    ole->SetClientSite(nullptr);
+    browser->put_Visible(VARIANT_TRUE);
+    VARIANT empty = {};
+    VariantInit(&empty);
+    empty.vt = VT_EMPTY;
+    BSTR bstrUrl = SysAllocString(url.c_str());
+    browser->Navigate(bstrUrl, &empty, &empty, &empty, &empty);
+    SysFreeString(bstrUrl);
+    SHANDLE_PTR hwnd = 0;
+    if (FAILED(browser->get_HWND(&hwnd)) || !hwnd) {
+        browser->Release();
+        state->htmlPreview = false;
+        return false;
+    }
+    state->htmlBrowser = browser;
+    state->htmlWindow = (HWND)hwnd;
+    SetParent(state->htmlWindow, state->panel);
+    UINT dpi = GetDpiForWindowSafe(state->panel);
     RECT rect = {};
     GetClientRect(state->panel, &rect);
-    rect.left += Scale(16, GetDpiForWindowSafe(state->panel));
-    rect.right -= Scale(16, GetDpiForWindowSafe(state->panel));
-    rect.top = Scale(46, GetDpiForWindowSafe(state->panel)) + Scale(12, GetDpiForWindowSafe(state->panel));
-    rect.bottom -= Scale(42, GetDpiForWindowSafe(state->panel));
-    hr = ole->DoVerb(OLEIVERB_INPLACEACTIVATE, nullptr, nullptr, 0,
-                     state->panel, &rect);
-    if (FAILED(hr)) {
-        ole->Release();
-        state->htmlPreview = false;
-        return false;
-    }
-    IWebBrowser2* browser = nullptr;
-    if (SUCCEEDED(ole->QueryInterface(IID_IWebBrowser2, (void**)&browser)) && browser) {
-        state->htmlBrowser = browser;
-        state->htmlOle = ole;
-        SHANDLE_PTR hwnd = 0;
-        browser->get_HWND(&hwnd);
-        state->htmlWindow = (HWND)hwnd;
-        VARIANT empty;
-        VariantInit(&empty);
-        empty.vt = VT_EMPTY;
-        BSTR bstrUrl = SysAllocString(url.c_str());
-        browser->Navigate(bstrUrl, &empty, &empty, &empty, &empty);
-        SysFreeString(bstrUrl);
-        return true;
-    }
-    ole->Release();
-    state->htmlPreview = false;
-    return false;
+    rect.left += Scale(16, dpi);
+    rect.right -= Scale(16, dpi);
+    rect.top = Scale(46, dpi) + Scale(12, dpi);
+    rect.bottom -= Scale(42, dpi);
+    SetWindowPos(state->htmlWindow, nullptr, rect.left, rect.top,
+                 rect.right - rect.left, rect.bottom - rect.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    ShowWindow(state->htmlWindow, SW_SHOW);
+    return true;
 }
 
 static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
@@ -5429,6 +5418,7 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                 }
                 ShowMediaLoading(state);
                 if (!StartMediaEnginePreview(state)) {
+                    Wh_Log(L"media: engine preview failed for %s", state->path.c_str());
                     std::wstring mediaDiag;
                     std::wstring mediaExtension = LowerExtension(state->path);
                     if (LoadPdfPreview(state, L"." + mediaExtension, &mediaDiag)) {
@@ -5438,6 +5428,9 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                         }
                         state->mediaWidth = 0;
                         state->mediaHeight = 0;
+                    } else {
+                        Wh_Log(L"media: no handler for %s (%s)", state->path.c_str(),
+                              mediaDiag.c_str());
                     }
                 }
             }
@@ -5449,19 +5442,22 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                 state->propNote =
                     L"This PDF is too large to preview here.";
             } else {
-                // The preview handler has to be created on this thread. The
-                // spinner is painted first so the panel never looks stuck.
                 state->mediaKind = L"PDF";
                 state->mediaBytes = result->size;
                 ShowMediaLoading(state);
                 state->mediaPreview = true;
                 state->mediaPending = false;
-                std::wstring pdfDiag;
-                if (!LoadPdfPreview(state, L".pdf", &pdfDiag)) {
+                std::wstring url = L"file:///";
+                for (wchar_t c : state->path) {
+                    if (c == L'\\') url += L'/';
+                    else url += c;
+                }
+                if (!StartHtmlPreview(state, url)) {
+                    Wh_Log(L"pdf: embedded browser failed for %s",
+                          state->path.c_str());
                     ClearMediaPreview(state);
                     state->mediaPreview = false;
-                    state->propNote =
-                        L"No PDF preview is available: " + pdfDiag + L".";
+                    state->propNote = L"No PDF preview is available.";
                 }
             }
             break;
@@ -5597,7 +5593,11 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                     else url += c;
                 }
                 state->mediaPreview = false;
-                StartHtmlPreview(state, url);
+                if (!StartHtmlPreview(state, url)) {
+                    Wh_Log(L"markdown: embedded browser failed, falling back to text for %s",
+                          state->path.c_str());
+                    StartTextLoad(state);
+                }
             } else {
                 StartTextLoad(state);
             }
@@ -8021,7 +8021,7 @@ static void LayoutPanelContent(PanelState* state) {
     if (state->mediaEngineActive) {
         PositionMediaEnginePreview(state);
     }
-    if (state->htmlPreview && state->htmlOle) {
+    if (state->htmlPreview && state->htmlWindow && IsWindow(state->htmlWindow)) {
         UINT dpi = GetDpiForWindowSafe(state->panel);
         RECT client = {};
         GetClientRect(state->panel, &client);
@@ -8030,13 +8030,9 @@ static void LayoutPanelContent(PanelState* state) {
         body.right -= Scale(16, dpi);
         body.top = Scale(46, dpi) + Scale(12, dpi);
         body.bottom = client.bottom - Scale(42, dpi);
-        IOleInPlaceObject* inPlace = nullptr;
-        if (SUCCEEDED(state->htmlOle->QueryInterface(IID_IOleInPlaceObject,
-                                                     (void**)&inPlace)) &&
-            inPlace) {
-            inPlace->SetObjectRects(&body, &body);
-            inPlace->Release();
-        }
+        SetWindowPos(state->htmlWindow, nullptr, body.left, body.top,
+                     body.right - body.left, body.bottom - body.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
     ClampScroll(state);
