@@ -1,0 +1,103 @@
+name: Build QuickLook
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  DOTNET_VERSION: '8.0.x'
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 'true'
+  PROJECT_PATH: 'src/QuickLook/QuickLook.csproj'
+  PUBLISH_DIR: 'artifacts/publish'
+
+jobs:
+  build:
+    name: Build (${{ matrix.configuration }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [ Release ]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Restore
+        run: dotnet restore ${{ env.PROJECT_PATH }} -r win-x64
+
+      - name: Build
+        run: |
+          dotnet build ${{ env.PROJECT_PATH }} `
+            -c ${{ matrix.configuration }} `
+            -r win-x64 `
+            --no-restore `
+            -p:Platform=x64 `
+            -p:WindowsAppSDKSelfContained=true `
+            -p:WindowsPackageType=None `
+            -p:PublishReadyToRun=true
+
+      - name: Publish (unpackaged, self-contained)
+        run: |
+          dotnet publish ${{ env.PROJECT_PATH }} `
+            -c ${{ matrix.configuration }} `
+            -r win-x64 `
+            --no-build `
+            --self-contained true `
+            -p:WindowsAppSDKSelfContained=true `
+            -p:WindowsPackageType=None `
+            -p:PublishSingleFile=false `
+            -p:DebugType=None `
+            -p:DebugSymbols=false `
+            -o ${{ env.PUBLISH_DIR }}
+
+      - name: Trim (optional — drop PDBs, test data)
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path ${{ env.PUBLISH_DIR }} -Filter *.pdb -Recurse | Remove-Item -Force
+          Get-ChildItem -Path ${{ env.PUBLISH_DIR }} -Include *.xml,*.json -Recurse |
+            Where-Object { $_.Name -notin @('QuickLook.runtimeconfig.json','QuickLook.deps.json') } |
+            Remove-Item -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuickLook-win-x64-${{ matrix.configuration }}
+          path: ${{ env.PUBLISH_DIR }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Zip release bundle
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "${{ env.PUBLISH_DIR }}/*" `
+            -DestinationPath "QuickLook-${{ github.ref_name }}-win-x64.zip" `
+            -CompressionLevel Optimal
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: QuickLook-${{ github.ref_name }}-win-x64.zip
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, 'rc') || contains(github.ref_name, 'beta') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -159,3 +159,14 @@ The inflate code that reads Word and OpenDocument files is derived from zlib's `
 zlib license notice in the source.
 
 Copyright (c) 2026-present Ziad Khaled.
+
+## WinUI 3 port — features that cannot be preserved
+
+The standalone app runs out-of-process and never injects into Explorer. The following signature features of the injected mod are impossible from an external process and are intentionally not reproduced:
+
+- **Column reflow** (shrinking Explorer's file list to make room for the panel) — impossible without injection. The panel floats over/next to Explorer instead of resizing it.
+- **Child window parenting** — cross-process parent/child was broken since Vista. The panel is a separate top-level window with `WS_POPUP` styling; `WS_EX_TOOLWINDOW` + `WS_EX_NOACTIVATE` keep it out of Alt+Tab.
+- **Swallowing Space only when Explorer is focused** — `WH_KEYBOARD_LL` is global. The filter (foreground window class + focused child class) makes it effectively Explorer-only, but a race is possible.
+- **Live theme sync with Explorer's per-window accent** — WinUI reads the system accent via `UISettings`; Explorer's per-window accent may differ.
+
+Future contributors should not reopen the injection approach.
