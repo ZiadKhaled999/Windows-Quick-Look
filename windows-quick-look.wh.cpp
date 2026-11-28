@@ -328,6 +328,7 @@ static const UINT QL_WM_OPEN_PATH = WM_APP + 20;
 static const UINT QL_WM_TEXT_LOADED = WM_APP + 21;
 // A worker thread finished decoding an image.
 static const UINT QL_WM_IMAGE_LOADED = WM_APP + 22;
+static const UINT QL_WM_PDF_LOADED = WM_APP + 25;
 // A worker thread finished probing the selected item.
 static const UINT QL_WM_PROBE_DONE = WM_APP + 23;
 static const UINT QL_WM_MEDIA_EVENT = WM_APP + 24;
@@ -653,6 +654,10 @@ static std::wstring Trim(const std::wstring& s) {
 }
 
 static std::wstring HighlightCode(const std::wstring& lang, const std::wstring& code) {
+    // A pathological block (or a huge file) must not stall this worker.
+    if (code.empty() || code.size() > 200000) {
+        return code;
+    }
     std::wstring kwlist =
         L"if else for while do return class struct int void bool char double float "
         L"const static inline public private protected virtual override new delete "
@@ -667,14 +672,23 @@ static std::wstring HighlightCode(const std::wstring& lang, const std::wstring& 
         kwlist = L"function const let var if else for while return class extends implements "
                  L"import export default async await try catch finally new this true false null";
     }
+    std::vector<std::wstring> words;
     std::wistringstream ss(kwlist);
     std::wstring word;
-    std::wstring out = code;
-    while (ss >> word) {
-        std::wregex re(L"\b" + word + L"\b");
-        out = std::regex_replace(out, re, L"<span class=\"kw\">" + word + L"</span>");
+    while (ss >> word) words.push_back(word);
+    if (words.empty()) return code;
+    std::wstring pattern = L"\\b(";
+    for (size_t i = 0; i < words.size(); i++) {
+        if (i) pattern += L"|";
+        pattern += words[i];
     }
-    return out;
+    pattern += L")\\b";
+    try {
+        std::wregex re(pattern);
+        return std::regex_replace(code, re, L"<span class=\"kw\">$1</span>");
+    } catch (...) {
+        return code;
+    }
 }
 
 
@@ -1461,6 +1475,7 @@ static void CollectBorderWindows(PanelState* state, std::vector<HWND>& out);
 static bool SameFolderPath(const std::wstring& left,
                            const std::wstring& right);
 static void UnloadPdfPreview(PanelState* state);
+static void UnloadPdfPreviewAsync(PanelState* state);
 static void CloseViewMenu(PanelState* state);
 static COLORREF BlendColor(COLORREF from, COLORREF to, int percent);
 static int ColorLuma(COLORREF color);
@@ -3593,14 +3608,35 @@ static void StopAllWorkers() {
         g_stopWorkers = true;
         handles.swap(g_workerHandles);
     }
+    // The wait is bounded: a worker stuck in a third-party shell extension or a
+    // hung surrogate cannot keep Explorer frozen on mod reload forever. After the
+    // deadline the still-running worker is detached (its handle is deliberately
+    // not closed) and logged, degrading to a single leaked thread instead of a
+    // hung Explorer.
+    ULONGLONG deadline = GetTickCount64() + 10000;
     for (HANDLE thread : handles) {
-        // The wait has no timeout: returning while a worker still runs would
-        // unmap code it is executing. The cancel is repeated because a worker
-        // can enter a new blocking call after the first one.
-        while (WaitForSingleObject(thread, 50) == WAIT_TIMEOUT) {
+        bool finished = false;
+        while (true) {
+            DWORD result = WaitForSingleObject(thread, 50);
+            if (result == WAIT_OBJECT_0) {
+                finished = true;
+                break;
+            }
+            if (result != WAIT_TIMEOUT) {
+                finished = true;
+                break;
+            }
             CancelSynchronousIo(thread);
+            if (GetTickCount64() >= deadline) {
+                break;
+            }
         }
-        CloseHandle(thread);
+        if (finished || WaitForSingleObject(thread, 0) == WAIT_OBJECT_0) {
+            CloseHandle(thread);
+        } else {
+            Wh_Log(L"StopAllWorkers: worker thread %p still running after "
+                   L"timeout; detaching handle (leaked)", (void*)thread);
+        }
     }
 }
 
@@ -3657,7 +3693,14 @@ static DWORD WINAPI TextLoadThreadProc(void* parameter) {
             tmp.text = result->textColor;
             tmp.accent = result->accentColor;
             tmp.path = result->path;
-            std::wstring html = RenderMarkdownToHtml(md, &tmp);
+            std::wstring html;
+            try {
+                html = RenderMarkdownToHtml(md, &tmp);
+            } catch (...) {
+                Wh_Log(L"markdown: RenderMarkdownToHtml threw for %s",
+                       result->path.c_str());
+                html.clear();
+            }
             // write temp file
             wchar_t tempPath[MAX_PATH] = {};
             GetTempPathW(MAX_PATH, tempPath);
@@ -4371,7 +4414,7 @@ static void ClearMediaPreview(PanelState* state) {
     if (!state) {
         return;
     }
-    UnloadPdfPreview(state);
+    UnloadPdfPreviewAsync(state);
     if (state->mediaEngine) {
         state->mediaEngine->Pause();
         state->mediaEngine->Shutdown();
@@ -5036,13 +5079,18 @@ static HRESULT InitializePreviewHandler(IUnknown* unknown,
 // `diag` (optional) receives what went wrong when the handler fails; it belongs
 // to the caller, so two Explorer windows loading a preview at the same time
 // never share it.
-static bool LoadPdfPreview(PanelState* state,
-                           const std::wstring& extension = L".pdf",
-                           std::wstring* diag = nullptr) {
-    if (!state || !state->panel || !IsWindow(state->panel)) {
+static bool LoadPdfPreviewCore(HWND panel, const std::wstring& path,
+                              const std::wstring& extension,
+                              IPreviewHandler** outHandler,
+                              std::wstring* diag) {
+    if (!panel || !IsWindow(panel) || !outHandler) {
         return false;
     }
-    UnloadPdfPreview(state);
+    if (*outHandler) {
+        (*outHandler)->Unload();
+        (*outHandler)->Release();
+        *outHandler = nullptr;
+    }
 
     std::wstring localDiag;
     std::wstring& diagOut = diag ? *diag : localDiag;
@@ -5091,7 +5139,7 @@ static bool LoadPdfPreview(PanelState* state,
             continue;
         }
         created = true;
-        HRESULT initHr = InitializePreviewHandler(candidate, state->path, trace);
+        HRESULT initHr = InitializePreviewHandler(candidate, path, trace);
         if (SUCCEEDED(initHr)) {
             unknown = candidate;
             hr = initHr;
@@ -5111,44 +5159,118 @@ static bool LoadPdfPreview(PanelState* state,
     }
 
     IPreviewHandler* handler = nullptr;
+    bool mediaHandler = false;
     if (SUCCEEDED(hr) &&
         SUCCEEDED(unknown->QueryInterface(IID_IPreviewHandler,
                                           (void**)&handler)) &&
         handler) {
-        state->previewHandler = handler;
+        *outHandler = handler;
         RECT client = {};
-        GetClientRect(state->panel, &client);
-        UINT dpi = GetDpiForWindowSafe(state->panel);
+        GetClientRect(panel, &client);
+        UINT dpi = GetDpiForWindowSafe(panel);
         RECT body = client;
         body.left += Scale(16, dpi);
         body.right -= Scale(16, dpi);
         body.top = Scale(46, dpi) + Scale(12, dpi);
         body.bottom = client.bottom - Scale(42, dpi);
 
-        hr = handler->SetWindow(state->panel, &body);
+        hr = handler->SetWindow(panel, &body);
         if (SUCCEEDED(hr)) {
             handler->SetRect(&body);
             hr = handler->DoPreview();
         }
         if (SUCCEEDED(hr)) {
-            state->mediaHandler = true;
+            mediaHandler = true;
         } else {
             diagOut = L"the preview handler could not render this file";
             Wh_Log(L"preview: handler %s render failed (0x%08lX)", clsidText,
                    (unsigned long)hr);
-            UnloadPdfPreview(state);
+            if (*outHandler) {
+                (*outHandler)->Unload();
+                (*outHandler)->Release();
+                *outHandler = nullptr;
+            }
         }
     } else {
-        UnloadPdfPreview(state);
+        if (*outHandler) {
+            (*outHandler)->Unload();
+            (*outHandler)->Release();
+            *outHandler = nullptr;
+        }
     }
 
     unknown->Release();
-    Wh_Log(L"pdf: handler=%p hr=0x%08lX", (void*)state->previewHandler,
-          (unsigned long)hr);
-    return state->mediaHandler;
+    Wh_Log(L"pdf: handler=%p hr=0x%08lX", (void*)*outHandler,
+           (unsigned long)hr);
+    return mediaHandler;
 }
 
-struct ImageLoadResult {
+struct PdfPreviewLoadResult {
+    HWND panel = nullptr;
+    unsigned generation = 0;
+    std::shared_ptr<std::atomic<unsigned>> token;
+    std::wstring path;
+    std::wstring extension;
+    std::wstring diag;
+    IPreviewHandler* handler = nullptr;
+    bool ok = false;
+    int context = 0; // 0 generic,1 pdf,2 office,3 video-fallback
+};
+
+static DWORD WINAPI PreviewHandlerReleaseThreadProc(void* parameter) {
+    IPreviewHandler* handler = static_cast<IPreviewHandler*>(parameter);
+    if (handler) {
+        handler->Unload();
+        handler->Release();
+    }
+    return 0;
+}
+
+static void UnloadPdfPreviewAsync(PanelState* state) {
+    if (!state || !state->previewHandler) return;
+    IPreviewHandler* handler = state->previewHandler;
+    state->previewHandler = nullptr;
+    state->mediaHandler = false;
+    if (!StartWorker(PreviewHandlerReleaseThreadProc, handler)) {
+        handler->Unload();
+        handler->Release();
+    }
+}
+
+static DWORD WINAPI PdfPreviewLoadThreadProc(void* parameter) {
+    PdfPreviewLoadResult* result = static_cast<PdfPreviewLoadResult*>(parameter);
+    CancelCheck cancel{&result->token, result->generation};
+    ComInitGuard comInit;
+    if (cancel()) {
+        delete result;
+        return 0;
+    }
+    if (!cancel()) {
+        result->ok = LoadPdfPreviewCore(result->panel, result->path,
+                                        result->extension, &result->handler,
+                                        &result->diag);
+    }
+    if (cancel()) {
+        if (result->handler) {
+            result->handler->Unload();
+            result->handler->Release();
+            result->handler = nullptr;
+            result->ok = false;
+        }
+        delete result;
+        return 0;
+    }
+    if (!result->panel || !PostMessageW(result->panel, QL_WM_PDF_LOADED, 0,
+                                       reinterpret_cast<LPARAM>(result))) {
+        if (result->handler) {
+            result->handler->Unload();
+            result->handler->Release();
+            result->handler = nullptr;
+        }
+        delete result;
+    }
+    return 0;
+}
     HWND panel = nullptr;
     unsigned generation = 0;
     std::shared_ptr<std::atomic<unsigned>> token;
@@ -5709,6 +5831,29 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 SelectObject(dc, omf);
                 DeleteObject(smallFont);
+            }
+        }
+
+        // Live waveform visualizer filling the empty space beside/below the CD.
+        {
+            DWORD now = GetTickCount();
+            int bars = 48;
+            int barW = std::max(2, static_cast<int>((body.right - body.left) / (bars * 2)));
+            int baseY = body.bottom - Scale(70, dpi);
+            int maxH = Scale(40, dpi);
+            for (int i = 0; i < bars; i++) {
+                double phase = (now / 120.0) + i * 0.35;
+                double h = (sin(phase) * 0.5 + 0.5) * maxH;
+                if (state->mediaEnginePlaying) {
+                    h = std::max(2.0, h);
+                } else {
+                    h = Scale(3, dpi);
+                }
+                int x = body.left + i * (barW * 2);
+                RECT bar = {x, baseY - (int)h, x + barW, baseY};
+                HBRUSH b = CreateSolidBrush(BlendColor(background, (state->accent != CLR_INVALID ? state->accent : GetUserAccentColor()), 40));
+                FillRect(dc, &bar, b);
+                DeleteObject(b);
             }
         }
 
@@ -6397,10 +6542,28 @@ static void FallbackDocumentPreview(PanelState* state, ULONGLONG size) {
     state->mediaPreview = true;
     state->mediaPending = false;
     std::wstring diag;
-    if (!LoadPdfPreview(state, L"." + extension, &diag)) {
-        ClearMediaPreview(state);
-        state->propNote =
-            L"No preview is available for this document: " + diag + L".";
+    state->mediaPending = true;
+    UnloadPdfPreviewAsync(state);
+    PdfPreviewLoadResult* result = new PdfPreviewLoadResult;
+    result->panel = state->panel;
+    result->generation = state->loadGeneration;
+    result->token = state->loadToken;
+    result->path = state->path;
+    result->extension = L"." + extension;
+    result->context = 0;
+    if (!StartWorker(PdfPreviewLoadThreadProc, result)) {
+        delete result;
+        // Fall back to synchronous load if no worker is available.
+        IPreviewHandler* h = nullptr;
+        std::wstring d;
+        if (!LoadPdfPreviewCore(state->panel, state->path, L"." + extension, &h, &d)) {
+            ClearMediaPreview(state);
+            state->propNote = L"No preview is available for this document: " + d + L".";
+        } else {
+            state->previewHandler = h;
+            state->mediaHandler = true;
+        }
+        state->mediaPending = false;
     }
 }
 
@@ -6512,6 +6675,81 @@ static bool StartHtmlPreview(PanelState* state, const std::wstring& url) {
     return true;
 }
 
+static void ApplyPdfPreviewLoadResult(PanelState* state,
+                                     PdfPreviewLoadResult* result) {
+    if (!result) return;
+    if (!state) {
+        if (result->handler) {
+            result->handler->Unload();
+            result->handler->Release();
+        }
+        delete result;
+        return;
+    }
+    if (result->generation != state->loadGeneration) {
+        // Stale: release the handler we created without touching state.
+        if (result->handler) {
+            result->handler->Unload();
+            result->handler->Release();
+            result->handler = nullptr;
+        }
+        delete result;
+        return;
+    }
+    state->mediaPending = false;
+    if (result->ok && result->handler) {
+        state->previewHandler = result->handler;
+        result->handler = nullptr;
+        state->mediaHandler = true;
+        if (result->context == 2) {
+            state->mediaPreview = true;
+        }
+        if (result->context == 3) {
+            if (state->mediaBitmap) {
+                DeleteObject(state->mediaBitmap);
+                state->mediaBitmap = nullptr;
+            }
+            state->mediaWidth = 0;
+            state->mediaHeight = 0;
+        }
+    } else {
+        if (result->handler) {
+            result->handler->Unload();
+            result->handler->Release();
+            result->handler = nullptr;
+        }
+        // Context-specific follow-up.
+        if (result->context == 1) { // Pdf
+            ClearMediaPreview(state);
+            state->mediaPreview = false;
+            state->propNote = L"No PDF preview is available: " + result->diag + L".";
+        } else if (result->context == 0) { // generic / FallbackDocumentPreview
+            ClearMediaPreview(state);
+            state->propNote =
+                L"No preview is available for this document: " + result->diag + L".";
+        } else if (result->context == 3) { // video fallback
+            Wh_Log(L"media: no handler for %s (%s)", state->path.c_str(),
+                   result->diag.c_str());
+        } else if (result->context == 2) { // Office
+            std::wstring extension = LowerExtension(state->path);
+            if (IsNativeDocExtension(extension)) {
+                StartTextLoad(state, true);
+            } else {
+                // legacy binary: already tried handler; fall back to properties.
+                ClearMediaPreview(state);
+                state->mediaPreview = false;
+                state->propNote =
+                    L"No preview is available for this document: " + result->diag + L".";
+            }
+        }
+    }
+    if (state->panel && IsWindow(state->panel)) {
+        LayoutPanelContent(state);
+        InvalidateRect(state->panel, nullptr, TRUE);
+    }
+    delete result;
+}
+
 static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
     if (!state || !result || result->generation != state->loadGeneration) {
         return;
@@ -6582,18 +6820,35 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                 ShowMediaLoading(state);
                 if (!StartMediaEnginePreview(state)) {
                     Wh_Log(L"media: engine preview failed for %s", state->path.c_str());
-                    std::wstring mediaDiag;
                     std::wstring mediaExtension = LowerExtension(state->path);
-                    if (LoadPdfPreview(state, L"." + mediaExtension, &mediaDiag)) {
-                        if (state->mediaBitmap) {
-                            DeleteObject(state->mediaBitmap);
-                            state->mediaBitmap = nullptr;
+                    state->mediaPending = true;
+                    UnloadPdfPreviewAsync(state);
+                    PdfPreviewLoadResult* vr = new PdfPreviewLoadResult;
+                    vr->panel = state->panel;
+                    vr->generation = state->loadGeneration;
+                    vr->token = state->loadToken;
+                    vr->path = state->path;
+                    vr->extension = L"." + mediaExtension;
+                    vr->context = 3;
+                    if (!StartWorker(PdfPreviewLoadThreadProc, vr)) {
+                        delete vr;
+                        std::wstring mediaDiag;
+                        IPreviewHandler* h = nullptr;
+                        if (LoadPdfPreviewCore(state->panel, state->path,
+                                                L"." + mediaExtension, &h, &mediaDiag)) {
+                            state->previewHandler = h;
+                            state->mediaHandler = true;
+                            if (state->mediaBitmap) {
+                                DeleteObject(state->mediaBitmap);
+                                state->mediaBitmap = nullptr;
+                            }
+                            state->mediaWidth = 0;
+                            state->mediaHeight = 0;
+                        } else {
+                            Wh_Log(L"media: no handler for %s (%s)", state->path.c_str(),
+                                   mediaDiag.c_str());
                         }
-                        state->mediaWidth = 0;
-                        state->mediaHeight = 0;
-                    } else {
-                        Wh_Log(L"media: no handler for %s (%s)", state->path.c_str(),
-                              mediaDiag.c_str());
+                        state->mediaPending = false;
                     }
                 }
             }
@@ -6609,15 +6864,31 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                 state->mediaBytes = result->size;
                 ShowMediaLoading(state);
                 state->mediaPreview = true;
-                state->mediaPending = false;
+                state->mediaPending = true;
+                UnloadPdfPreviewAsync(state);
                 std::wstring pdfDiag;
-                if (!LoadPdfPreview(state, L".pdf", &pdfDiag)) {
-                    Wh_Log(L"pdf: handler unavailable for %s (%s)", state->path.c_str(),
-                          pdfDiag.c_str());
-                    ClearMediaPreview(state);
-                    state->mediaPreview = false;
-                    state->propNote =
-                        L"No PDF preview is available: " + pdfDiag + L".";
+                PdfPreviewLoadResult* pdfResult = new PdfPreviewLoadResult;
+                pdfResult->panel = state->panel;
+                pdfResult->generation = state->loadGeneration;
+                pdfResult->token = state->loadToken;
+                pdfResult->path = state->path;
+                pdfResult->extension = L".pdf";
+                pdfResult->context = 1;
+                if (!StartWorker(PdfPreviewLoadThreadProc, pdfResult)) {
+                    delete pdfResult;
+                    IPreviewHandler* h = nullptr;
+                    std::wstring d;
+                    if (!LoadPdfPreviewCore(state->panel, state->path, L".pdf", &h, &d)) {
+                        Wh_Log(L"pdf: handler unavailable for %s (%s)", state->path.c_str(),
+                               d.c_str());
+                        ClearMediaPreview(state);
+                        state->mediaPreview = false;
+                        state->propNote = L"No PDF preview is available: " + d + L".";
+                    } else {
+                        state->previewHandler = h;
+                        state->mediaHandler = true;
+                    }
+                    state->mediaPending = false;
                 }
             }
             break;
@@ -6631,19 +6902,34 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                 std::wstring extension = LowerExtension(state->path);
                 // Prefer a registered preview handler (Office, etc.) for rich
                 // rendering when one is available.
+                state->mediaKind = OfficeKindLabel(extension);
+                state->mediaBytes = result->size;
+                state->mediaPending = true;
+                UnloadPdfPreviewAsync(state);
                 std::wstring diag;
-                if (LoadPdfPreview(state, L"." + extension, &diag)) {
-                    state->mediaKind = OfficeKindLabel(extension);
-                    state->mediaBytes = result->size;
-                    state->mediaPreview = true;
-                } else if (IsNativeDocExtension(extension)) {
-                    // Modern documents: the text is read straight from the
-                    // file on a worker thread and shown as a text preview.
-                    StartTextLoad(state, true);
+                PdfPreviewLoadResult* or_ = new PdfPreviewLoadResult;
+                or_->panel = state->panel;
+                or_->generation = state->loadGeneration;
+                or_->token = state->loadToken;
+                or_->path = state->path;
+                or_->extension = L"." + extension;
+                or_->context = 2;
+                if (!StartWorker(PdfPreviewLoadThreadProc, or_)) {
+                    delete or_;
+                    IPreviewHandler* h = nullptr;
+                    std::wstring d;
+                    if (LoadPdfPreviewCore(state->panel, state->path, L"." + extension, &h, &d)) {
+                        state->previewHandler = h;
+                        state->mediaHandler = true;
+                        state->mediaPreview = true;
+                    } else if (IsNativeDocExtension(extension)) {
+                        StartTextLoad(state, true);
+                    } else {
+                        FallbackDocumentPreview(state, result->size);
+                    }
+                    state->mediaPending = false;
                 } else {
-                    // Legacy binary formats: only a registered preview
-                    // handler can show them.
-                    FallbackDocumentPreview(state, result->size);
+                    // mediaPreview is set on success in ApplyPdfPreviewLoadResult.
                 }
             }
             break;
@@ -11388,7 +11674,7 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                             state->mediaEngine->SetVolume(state->mediaEngineVolume);
                         }
                     } else {
-                        int trackW = std::max(1, trackRight - state->mediaVolumeRect.left);
+                        int trackW = std::max(1, static_cast<int>(trackRight - state->mediaVolumeRect.left));
                         float frac = static_cast<float>(point.x - state->mediaVolumeRect.left) /
                                      static_cast<float>(trackW);
                         frac = std::max(0.0f, std::min(1.0f, frac));
@@ -11678,7 +11964,7 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                 UINT dpi = GetDpiForWindowSafe(hwnd);
                 int labelW = Scale(24, dpi);
                 int trackRight = state->mediaVolumeRect.right - labelW;
-                int trackW = std::max(1, trackRight - state->mediaVolumeRect.left);
+                int trackW = std::max(1, static_cast<int>(trackRight - state->mediaVolumeRect.left));
                 float frac = static_cast<float>(x - state->mediaVolumeRect.left) /
                              static_cast<float>(trackW);
                 frac = std::max(0.0f, std::min(1.0f, frac));
@@ -11845,6 +12131,22 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                 DeleteObject(result->bitmap);
             }
             delete result;
+            return 0;
+        }
+        case QL_WM_PDF_LOADED: {
+            PdfPreviewLoadResult* result =
+                reinterpret_cast<PdfPreviewLoadResult*>(lParam);
+            if (state) {
+                ApplyPdfPreviewLoadResult(state, result);
+            } else {
+                if (result) {
+                    if (result->handler) {
+                        result->handler->Unload();
+                        result->handler->Release();
+                    }
+                    delete result;
+                }
+            }
             return 0;
         }
         case QL_WM_MEDIA_EVENT: {
@@ -12078,6 +12380,20 @@ static void DrainPanelResults(HWND panel) {
                 }
                 delete result;
             }
+        }
+    }
+    // Stale PDF preview loads posted but not yet handled.
+    MSG pdfMsg = {};
+    while (PeekMessageW(&pdfMsg, panel, QL_WM_PDF_LOADED, QL_WM_PDF_LOADED,
+                        PM_REMOVE | PM_NOYIELD)) {
+        PdfPreviewLoadResult* r =
+            reinterpret_cast<PdfPreviewLoadResult*>(pdfMsg.lParam);
+        if (r) {
+            if (r->handler) {
+                r->handler->Unload();
+                r->handler->Release();
+            }
+            delete r;
         }
     }
 }
@@ -12803,7 +13119,7 @@ static void StopHookThread() {
 // ---------------------------------------------------------------------------
 
 static void LoadSettings() {
-    g_reflowColumns = false;
+    g_reflowColumns = Wh_GetIntSetting(L"reflowColumns") != 0;
     g_textRememberOptions = Wh_GetIntSetting(L"textRememberOptions") != 0;
     g_defaultTextLineNumbers = Wh_GetIntSetting(L"textLineNumbers") != 0;
     g_defaultTextZebra = Wh_GetIntSetting(L"textZebra") != 0;
@@ -12849,7 +13165,17 @@ static HWND WINAPI CreateWindowExW_Hook(DWORD dwExStyle, LPCWSTR lpClassName,
     return hwnd;
 }
 
+static LONG WINAPI ModUnhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
+    if (ep && ep->ExceptionRecord) {
+        Wh_Log(L"Windows-Quick-Look: unhandled exception 0x%08lX at %p",
+               (unsigned long)ep->ExceptionRecord->ExceptionCode,
+               ep->ExceptionRecord->ExceptionAddress);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 BOOL Wh_ModInit() {
+    SetUnhandledExceptionFilter(ModUnhandledExceptionFilter);
     Wh_Log(L"Windows-Quick-Look initializing");
     LoadSettings();
     g_panelWidthDip = std::max(0, Wh_GetIntValue(L"panelWidthDip", 0));
