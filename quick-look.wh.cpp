@@ -1,10 +1,10 @@
 // ==WindhawkMod==
 // @id              quick-look
-// @name            Quick Look
+// @name            Windows-Quick-Look
 // @description     Preview the file or folder selected in File Explorer with Space, in a panel docked inside the window.
 // @version         2.0.0
-// @author          David Ravelo
-// @github          https://github.com/DavidRaveloU
+// @author          Ziad Khaled
+// @github          https://github.com/ZiadKhaled999
 // @include         explorer.exe
 // @architecture    x86-64
 // @compilerOptions -lole32 -loleaut32 -lshell32 -luser32 -lgdi32 -lcomctl32 -luuid -luxtheme -ldwmapi -lwindowscodecs -lmsimg32 -ladvapi32 -lshlwapi -lmfplat -lmfreadwrite -lmfuuid -lruntimeobject

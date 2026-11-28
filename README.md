@@ -1,8 +1,10 @@
 <div align="center">
 
-# Quick Look For Windhawk
+# Windows-Quick-Look For Windhawk
 
 A native Quick Look preview for Windows File Explorer, packed as a [Windhawk](https://windhawk.net) mod.
+
+Initially forked from [David Ravelo](https://github.com/DavidRaveloU) (DavidRaveloU).
 
 Select a file or a folder and press **Space**. That is the whole idea.
 
