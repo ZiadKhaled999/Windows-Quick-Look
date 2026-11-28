@@ -1,5 +1,5 @@
 // ==WindhawkMod==
-// @id              quick-look
+// @id              windows-quick-look
 // @name            Windows-Quick-Look
 // @description     Preview the file or folder selected in File Explorer with Space, in a panel docked inside the window.
 // @version         2.0.0
@@ -7,7 +7,7 @@
 // @github          https://github.com/ZiadKhaled999
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -loleaut32 -lshell32 -luser32 -lgdi32 -lcomctl32 -luuid -luxtheme -ldwmapi -lwindowscodecs -lmsimg32 -ladvapi32 -lshlwapi -lmfplat -lmfreadwrite -lmfuuid -lruntimeobject
+// @compilerOptions -lole32 -loleaut32 -lshell32 -luser32 -lgdi32 -lcomctl32 -luuid -luxtheme -ldwmapi -lwindowscodecs -lmsimg32 -ladvapi32 -lshlwapi -ldwrite -lmfplat -lmfreadwrite -lmfuuid -lruntimeobject
 // @license         MIT
 // ==/WindhawkMod==
 
@@ -37,18 +37,16 @@
 
 // ==WindhawkModReadme==
 /*
-# Quick Look
+# Windows-Quick-Look
 
-A native Quick Look preview for Windows File Explorer, packed as a [Windhawk](https://windhawk.net) mod.
+A native Windows-Quick-Look preview for Windows File Explorer, packed as a [Windhawk](https://windhawk.net) mod.
 
 Select a file or a folder and press **Space**. That is the whole idea.
 
-![Quick Look panel docked in File Explorer](https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/preview.png)
+![Windows-Quick-Look panel docked in File Explorer](https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/preview.png)
 
-Quick Look docks a real panel **inside the File Explorer window**, next to the file list, and previews
-whatever is selected. It is not a floating window: it is a child of the Explorer tab, so it moves with
-it, is clipped to it and, if you want, shrinks the Details columns to reserve its own space, the way
-File Pilot's inspector does.
+Windows-Quick-Look opens a floating preview window over File Explorer and previews whatever is
+selected. It is a popup window with rounded corners and an acrylic backdrop.
 
 Folders open with **Explorer's own file list**, not a copy: the same icons, columns, sorting, view modes
 and scrollbars. Text, images, video, audio, PDF, Word, Excel, PowerPoint, archives and everything else
@@ -57,9 +55,8 @@ touches the disk ever blocks Explorer.
 
 ## Highlights
 
-- **A panel, not a window.** Space opens it, Space or Esc closes it, the header has a close button for the
-  mouse. It docks on the right, or at the bottom when the window is too narrow; drag its edge to change
-  its width and the width is remembered.
+- **A window, not a panel.** Space opens it, Space or Esc closes it, with a close button for the
+  mouse. It floats above Explorer with rounded corners and an acrylic backdrop.
 - **Folders, with Explorer's own list.** The preview hosts a real Explorer browser, so icons, columns,
   sorting, grouping and the Details / List / Icons view modes are Explorer's. A view dropdown in the
   header switches between Details, List, Small, Medium, Large and Extra Large icons.
@@ -97,23 +94,23 @@ touches the disk ever blocks Explorer.
 
 A few of the things it previews:
 
-![Quick Look archive preview](https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/archive.png)
+![Windows-Quick-Look archive preview](https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/archive.png)
 
-![Quick Look text preview](https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/text.png)
+![Windows-Quick-Look text preview](https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/text.png)
 
-![Quick Look image preview](https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/images.png)
+![Windows-Quick-Look image preview](https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/images.png)
 
-![Quick Look PDF preview](https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/pdf.png)
+![Windows-Quick-Look PDF preview](https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/pdf.png)
 
-![Quick Look document preview](https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/office.png)
+![Windows-Quick-Look document preview](https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/office.png)
 
 ## Install
 
 1. Install [Windhawk](https://windhawk.net) (Windows 10 or 11).
-2. Open [Quick Look on windhawk.net](https://windhawk.net/mods/quick-look) and press **Install**.
+2. Open [Windows-Quick-Look on windhawk.net](https://windhawk.net/mods/quick-look) and press **Install**.
 3. Select a file or folder in File Explorer and press **Space**.
 
-Quick Look is an **injected** mod: it runs inside `explorer.exe`, which is what lets the panel be a real
+Windows-Quick-Look is an **injected** mod: it runs inside `explorer.exe`, which is what lets the panel be a real
 child of the window instead of a window that follows it.
 
 ## Keys
@@ -154,7 +151,7 @@ child of the window instead of a window that follows it.
 ## How it behaves
 
 - **The panel never navigates.** Double-clicking a folder inside the preview opens its **Properties**;
-  it does not enter it. Quick Look is a preview, not a file manager.
+  it does not enter it. Windows-Quick-Look is a preview, not a file manager.
 - **Single click selects.** A double click on empty space does nothing.
 - **Cloud files are left alone.** A file that is only a placeholder is not downloaded to be previewed.
 - **Text is capped.** A text preview reads the first 200 KB and says so in the footer.
@@ -8704,7 +8701,7 @@ static void DrawPanel(HDC dc, const RECT& client, PanelState* state) {
         RECT titleRect = header;
         titleRect.left += Scale(16, dpi);
         titleRect.right -= Scale(16, dpi);
-        DrawTextW(dc, L"Quick Look", -1, &titleRect,
+        DrawTextW(dc, L"Windows-Quick-Look", -1, &titleRect,
                   DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     }
     if (state && state->textPreview) {
@@ -11438,7 +11435,7 @@ static HWND WINAPI CreateWindowExW_Hook(DWORD dwExStyle, LPCWSTR lpClassName,
 }
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"Quick Look initializing");
+    Wh_Log(L"Windows-Quick-Look initializing");
     LoadSettings();
     g_panelWidthDip = std::max(0, Wh_GetIntValue(L"panelWidthDip", 0));
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -11519,7 +11516,7 @@ void Wh_ModSettingsChanged() {
 }
 
 void Wh_ModUninit() {
-    Wh_Log(L"Quick Look unloading");
+    Wh_Log(L"Windows-Quick-Look unloading");
     g_unloading = true;
 
     // 1. Nothing can start new work any more: the key hook goes first, then

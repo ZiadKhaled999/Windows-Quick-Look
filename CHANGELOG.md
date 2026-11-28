@@ -1,12 +1,32 @@
 # Changelog
 
-All notable changes to **Quick Look** are documented in this file.
+All notable changes to **Windows-Quick-Look** are documented in this file.
+
+This project continues the fork of [David Ravelo](https://github.com/DavidRaveloU) (Quick-Look-Windhawk); versioning continues from 2.0.0.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 > Releases are listed **newest first**. Sections are only ever added: a new version gets a
 > new entry on top and the previous ones are kept exactly as they were.
+
+## [2.0.0] - 2026-11-28
+
+### Added
+
+- **Windows-Quick-Look rebrand** continuing the forked repository.
+- **Markdown preview** rendered as HTML via an embedded browser control.
+- **HTML preview** rendered in an embedded browser control.
+- **Media playback** for audio/video with transport controls (play/pause, seek, volume) via Media Foundation.
+- **Image rotation** (Shift+click).
+- **Font preview** pangram waterfall for TTF/OTF/WOFF/WOFF2 via GDI.
+- **E-book (EPUB)** text extraction.
+- **SVG** image support.
+- **Rich Office previews** via registered preview handlers before text fallback.
+
+### Changed
+
+- Renamed mod to Windows-Quick-Look; author Ziad Khaled.
 
 ## [1.1.0] - 2026-11-20
 

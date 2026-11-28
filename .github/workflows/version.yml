@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
     paths:
-      - quick-look.wh.cpp
+      - windows-quick-look.wh.cpp
   workflow_dispatch:
 
 permissions:
@@ -18,10 +18,10 @@ jobs:
 
       - name: Sync version.json from the mod's @version
         run: |
-          version=$(grep -m1 '@version' quick-look.wh.cpp | sed -E 's/.*@version[[:space:]]+//' | tr -d '[:space:]')
+          version=$(grep -m1 '@version' windows-quick-look.wh.cpp | sed -E 's/.*@version[[:space:]]+//' | tr -d '[:space:]')
           echo "Detected version: $version"
           if [ -z "$version" ]; then
-            echo "No @version line found in quick-look.wh.cpp."
+            echo "No @version line found in windows-quick-look.wh.cpp."
             exit 1
           fi
           printf '{\n  "version": "%s"\n}\n' "$version" > version.json

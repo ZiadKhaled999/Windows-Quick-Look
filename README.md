@@ -2,7 +2,7 @@
 
 # Windows-Quick-Look For Windhawk
 
-A native Quick Look preview for Windows File Explorer, packed as a [Windhawk](https://windhawk.net) mod.
+A native Windows-Quick-Look preview for Windows File Explorer, packed as a [Windhawk](https://windhawk.net) mod.
 
 Initially forked from [David Ravelo](https://github.com/DavidRaveloU) (DavidRaveloU).
 
@@ -25,44 +25,19 @@ Select a file or a folder and press **Space**. That is the whole idea.
 
 </div>
 
-Quick Look docks a real panel **inside the File Explorer window**, next to the file list, and previews
-whatever is selected. It is not a floating window: it is a child of the Explorer tab, so it moves with
-it, is clipped to it and, if you want, shrinks the Details columns to reserve its own space, the way
-File Pilot's inspector does.
+Windows-Quick-Look opens a floating preview window over File Explorer and previews whatever is
+selected. It is a popup window with rounded corners and an acrylic backdrop, so it stays on top of the
+Explorer window instead of being docked inside it.
 
 Folders open with **Explorer's own file list**, not a copy: the same icons, columns, sorting, view modes
 and scrollbars. Text, images, video, audio, PDF, Word, Excel, PowerPoint, archives and everything else
 have their own preview or a proper fallback. Nothing runs on a timer in the background, and nothing that
 touches the disk ever blocks Explorer.
 
-## Screenshots
-
-<p align="left">
-  <img width="760" alt="Quick Look panel docked in File Explorer" src="https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/preview.png" />
-</p>
-
-
-A few of the things it previews:
-
-<table>
-  <tr>
-    <td align="center"><img width="230" alt="WinRAR and ZIP archive preview" src="https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/archive.png" /><br><b>Winrar/Zip</b> &middot; Support</td>
-    <td align="center"><img width="230" alt="Plain text preview with line numbers" src="https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/text.png" /><br><b>Plain Text</b> &middot; Support</td>
-    <td align="center"><img width="230" alt="Image preview" src="https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/images.png" /><br><b>Images</b> &middot; Support</td>
-  </tr>
-  <tr>
-    <td align="center"><img width="230" alt="PDF preview" src="https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/pdf.png" /><br><b>PDF</b> &middot; Support</td>
-    <td align="center"><img width="230" alt="Office document preview, read as text" src="https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/office.png" /><br><b>Office Files</b> &middot; Support (Only text)</td>
-    <td align="center"><img width="230" alt="Folder preview" src="https://raw.githubusercontent.com/DavidRaveloU/Quick-Look-Windhawk/main/assets/preview.png" /><br><b>Folder</b> &middot; Support</td>
-
-  </tr>
-</table>
-
 ## Highlights
 
-- **A panel, not a window.** Space opens it, Space or Esc closes it, the header has a close button for the
-  mouse. It docks on the right, or at the bottom when the window is too narrow; drag its edge to change
-  its width and the width is remembered.
+- **A window, not a panel.** Space opens it, Space or Esc closes it, with a close button for the
+  mouse. It floats above Explorer with rounded corners and an acrylic backdrop.
 - **Folders, with Explorer's own list.** The preview hosts a real Explorer browser, so icons, columns,
   sorting, grouping and the Details / List / Icons view modes are Explorer's. A view dropdown in the
   header switches between Details, List, Small, Medium, Large and Extra Large icons.
@@ -102,10 +77,10 @@ A few of the things it previews:
 
 1. Install [Windhawk](https://windhawk.net) (Windows 10 or 11).
 2. In Windhawk open **Mods** → **Create a new mod**, paste the contents of
-   [`quick-look.wh.cpp`](quick-look.wh.cpp) in place of the editor contents and save.
+   [`windows-quick-look.wh.cpp`](windows-quick-look.wh.cpp) in place of the editor contents and save.
 3. Select a file or folder in File Explorer and press **Space**.
 
-Quick Look is an **injected** mod: it runs inside `explorer.exe`, which is what lets the panel be a real
+Windows-Quick-Look is an **injected** mod: it runs inside `explorer.exe`, which is what lets the panel be a real
 child of the window instead of a window that follows it.
 
 ## Keys
@@ -149,7 +124,7 @@ child of the window instead of a window that follows it.
 ## How it behaves
 
 - **The panel never navigates.** Double-clicking a folder inside the preview opens its **Properties**;
-  it does not enter it. Quick Look is a preview, not a file manager.
+  it does not enter it. Windows-Quick-Look is a preview, not a file manager.
 - **Single click selects.** A double click on empty space does nothing.
 - **Cloud files are left alone.** A file that is only a placeholder is not downloaded to be previewed.
 - **Text is capped.** A text preview reads the first 200 KB and says so in the footer.
@@ -165,15 +140,17 @@ child of the window instead of a window that follows it.
 
 ## Contributing
 
-Bug reports, fixes and new features are welcome. Open an
-[issue](https://github.com/DavidRaveloU/Quick-Look-Windhawk/issues) with your Windows build, the mod
-version, the steps to reproduce it and, when it is visual, a screenshot or a short clip.
+Bug reports, fixes and new features are welcome. Open an issue with your Windows build, mod version,
+steps to reproduce, and (if visual) a screenshot or short clip.
 
-For a pull request: fork, branch from `main`, change `quick-look.wh.cpp`, confirm it compiles and open
-the PR describing **what** changed and **why**. One bug or feature per PR is much easier to review.
+For pull requests:
+- Fork and branch from `main`.
+- Keep changes focused: one bug or feature per PR.
+- Edit `windows-quick-look.wh.cpp` only unless docs are needed.
+- Build/test on Windows before submitting.
+- Do not change `@version` or `version.json`; the maintainer sets those.
 
-Leave `@version` in the mod header and `version.json` alone: the maintainer sets both when a release is
-published, so they always agree with what the mod shows.
+Be respectful and follow the code of conduct.
 
 ## License
 
