@@ -2679,7 +2679,7 @@ static bool ReadDocumentContent(const std::wstring& path, std::wstring& raw,
                 }
                 std::string xml;
                 if (!ReadZipEntry(zip, name, xml)) continue;
-                std::wstring wide = Utf8ToWide(xml);
+                std::wstring wide = qldoc::Utf8ToWide(xml);
                 std::wstring stripped;
                 bool inTag = false;
                 for (wchar_t ch : wide) {
@@ -4669,7 +4669,7 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
                                         (seek.right - seek.left) *
                                         (state->mediaEnginePosition /
                                          state->mediaEngineDuration));
-            thumbX = std::max(seek.left, std::min(thumbX, seek.right));
+            thumbX = std::max(static_cast<int>(seek.left), std::min(thumbX, static_cast<int>(seek.right)));
             RECT filled = {seek.left, seek.top, thumbX, seek.bottom};
             HBRUSH filledBrush = CreateSolidBrush(content);
             FillRect(dc, &filled, filledBrush);
@@ -5269,14 +5269,31 @@ static bool StartMediaEnginePreview(PanelState* state) {
         state->mediaEngineActive = false;
         return false;
     }
-    MF_MEDIA_ENGINE_INIT_PARAMS params = {};
-    params.cbSize = sizeof(params);
-    params.hWnd = state->panel;
-    params.pMES = state->mediaEngineNotify;
-    params.dwFlags = 0;
+    if (!state->mediaVideoWnd || !IsWindow(state->mediaVideoWnd)) {
+        state->mediaVideoWnd = CreateWindowExW(0, L"STATIC", L"",
+                                               WS_CHILD | WS_VISIBLE |
+                                                   WS_CLIPCHILDREN,
+                                               0, 0, 10, 10, state->panel,
+                                               nullptr, g_instance, nullptr);
+    }
+    IMFAttributes* attributes = nullptr;
+    if (FAILED(MFCreateAttributes(&attributes, 2)) || !attributes) {
+        if (state->mediaEngineNotify) {
+            state->mediaEngineNotify->Release();
+            state->mediaEngineNotify = nullptr;
+        }
+        if (factory) factory->Release();
+        state->mediaEngineActive = false;
+        return false;
+    }
+    attributes->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, state->mediaEngineNotify);
+    attributes->SetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND,
+                          reinterpret_cast<UINT64>(state->mediaVideoWnd));
     IMFMediaEngine* engine = nullptr;
-    hr = factory->CreateInstance(0, &params, &engine);
+    hr = factory->CreateInstance(0, attributes, &engine);
+    attributes->Release();
     factory->Release();
+    factory = nullptr;
     if (FAILED(hr) || !engine) {
         if (state->mediaEngineNotify) {
             state->mediaEngineNotify->Release();
@@ -5285,17 +5302,7 @@ static bool StartMediaEnginePreview(PanelState* state) {
         state->mediaEngineActive = false;
         return false;
     }
-    if (!state->mediaVideoWnd || !IsWindow(state->mediaVideoWnd)) {
-        state->mediaVideoWnd = CreateWindowExW(0, L"STATIC", L"",
-                                               WS_CHILD | WS_VISIBLE |
-                                                   WS_CLIPCHILDREN,
-                                               0, 0, 10, 10, state->panel,
-                                               nullptr, g_instance, nullptr);
-    }
     state->mediaEngine = engine;
-    if (state->mediaVideoWnd) {
-        engine->SetVideoWindow(state->mediaVideoWnd);
-    }
     BSTR url = SysAllocString(state->path.c_str());
     if (url) {
         engine->SetSource(url);
@@ -10086,8 +10093,8 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                     if (state->mediaEngineDuration > 0.0) {
                         double frac = static_cast<double>(point.x -
                                                           state->mediaSeekRect.left) /
-                                      std::max(1, state->mediaSeekRect.right -
-                                                      state->mediaSeekRect.left);
+                                       std::max(1, static_cast<int>(state->mediaSeekRect.right -
+                                                       state->mediaSeekRect.left));
                         frac = std::max(0.0, std::min(1.0, frac));
                         state->mediaEngine->SetCurrentTime(
                             frac * state->mediaEngineDuration);
@@ -10519,7 +10526,7 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                         break;
                 }
                 if (state->mediaEngine) {
-                    state->mediaEngine->GetCurrentTime(&state->mediaEnginePosition);
+                    state->mediaEnginePosition = state->mediaEngine->GetCurrentTime();
                 }
                 InvalidateRect(state->panel, nullptr, TRUE);
             }
@@ -10547,7 +10554,7 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
             }
             if (wParam == QL_TIMER_MEDIA) {
                 if (state && state->mediaEngine) {
-                    state->mediaEngine->GetCurrentTime(&state->mediaEnginePosition);
+                    state->mediaEnginePosition = state->mediaEngine->GetCurrentTime();
                     InvalidateRect(hwnd, nullptr, TRUE);
                 } else {
                     KillTimer(hwnd, QL_TIMER_MEDIA);
