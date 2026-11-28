@@ -181,4 +181,4 @@ Released under the **MIT License**. See [`LICENSE`](LICENSE).
 The inflate code that reads Word and OpenDocument files is derived from zlib's `puff.c` and keeps its
 zlib license notice in the source.
 
-Copyright (c) 2026-present David Ravelo.
+Copyright (c) 2026-present Ziad Khaled.
