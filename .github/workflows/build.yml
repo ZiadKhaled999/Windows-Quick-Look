@@ -35,6 +35,7 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
+          dotnet-quality: 'ga'
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
@@ -42,7 +43,11 @@ jobs:
       - name: Restore
         run: dotnet restore ${{ env.PROJECT_PATH }} -r win-x64
 
-      - name: Build
+      # Build step exists only for fast failure on PRs / manual dispatch.
+      # It MUST use the same RID and Platform as publish, or the publish step
+      # will look in a folder build never wrote to.
+      - name: Build (compile check)
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         run: |
           dotnet build ${{ env.PROJECT_PATH }} `
             -c ${{ matrix.configuration }} `
@@ -52,13 +57,16 @@ jobs:
             -p:WindowsAppSDKSelfContained=true `
             -p:WindowsPackageType=None
 
+      # Publish does its own build. Do NOT pass --no-build: publish and a
+      # standalone build produce outputs in different directories unless every
+      # flag matches exactly, and getting that wrong is a guaranteed MSB3030.
       - name: Publish (unpackaged, self-contained)
         run: |
           dotnet publish ${{ env.PROJECT_PATH }} `
             -c ${{ matrix.configuration }} `
             -r win-x64 `
-            --no-build `
             --self-contained true `
+            -p:Platform=x64 `
             -p:WindowsAppSDKSelfContained=true `
             -p:WindowsPackageType=None `
             -p:PublishSingleFile=false `
