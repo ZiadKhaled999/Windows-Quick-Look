@@ -4636,63 +4636,84 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
     }
 
     if (state->mediaEngineActive) {
-        COLORREF btnFill = BlendColor(background, content, 18);
-        HBRUSH brush = CreateSolidBrush(btnFill);
-        HPEN pen = CreatePen(PS_SOLID, 1, BlendColor(background, content, 40));
-        HGDIOBJ oldBrush = SelectObject(dc, brush);
-        HGDIOBJ oldPen = SelectObject(dc, pen);
+        COLORREF accent = state->accent != CLR_INVALID ? state->accent : GetUserAccentColor();
+        if (accent == CLR_INVALID) accent = GetSysColor(COLOR_HIGHLIGHT);
+        COLORREF accentText = ColorLuma(accent) > 140 ? RGB(0, 0, 0) : RGB(255, 255, 255);
+        HGDIOBJ nullPen = GetStockObject(NULL_PEN);
+
+        // Play button: flat accent pill with a transport glyph.
+        HBRUSH btnBrush = CreateSolidBrush(accent);
+        HGDIOBJ oldBrush = SelectObject(dc, btnBrush);
+        HGDIOBJ oldPen = SelectObject(dc, nullPen);
         RoundRect(dc, state->mediaPlayRect.left, state->mediaPlayRect.top,
-                  state->mediaPlayRect.right, state->mediaPlayRect.bottom, 8, 8);
+                  state->mediaPlayRect.right, state->mediaPlayRect.bottom,
+                  Scale(6, dpi), Scale(6, dpi));
         SelectObject(dc, oldPen);
         SelectObject(dc, oldBrush);
-        DeleteObject(pen);
-        DeleteObject(brush);
-        SetTextColor(dc, content);
-        const wchar_t* label = state->mediaEnginePlaying ? L"Pause" : L"Play";
-        DrawTextW(dc, label, -1, &state->mediaPlayRect,
+        DeleteObject(btnBrush);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, accentText);
+        const wchar_t* glyph = state->mediaEnginePlaying ? L"\u23F8" : L"\u25B6";
+        DrawTextW(dc, glyph, -1, &state->mediaPlayRect,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-        // Seek bar.
+        // Seek bar: thin accent track with a thumb dot.
         RECT seek = state->mediaSeekRect;
-        HBRUSH track = CreateSolidBrush(BlendColor(background, content, 25));
-        FillRect(dc, &seek, track);
-        DeleteObject(track);
+        int trackH = std::max(2, Scale(4, dpi));
+        int trackY = seek.top + (seek.bottom - seek.top - trackH) / 2;
+        RECT track = {seek.left, trackY, seek.right, trackY + trackH};
+        HBRUSH trackBrush = CreateSolidBrush(BlendColor(background, content, 20));
+        FillRect(dc, &track, trackBrush);
+        DeleteObject(trackBrush);
         if (state->mediaEngineDuration > 0.0) {
             int thumbX = seek.left + static_cast<int>(
                                         (seek.right - seek.left) *
                                         (state->mediaEnginePosition /
                                          state->mediaEngineDuration));
             thumbX = std::max(static_cast<int>(seek.left), std::min(thumbX, static_cast<int>(seek.right)));
-            RECT filled = {seek.left, seek.top, thumbX, seek.bottom};
-            HBRUSH filledBrush = CreateSolidBrush(content);
-            FillRect(dc, &filled, filledBrush);
-            DeleteObject(filledBrush);
+            RECT filled = {seek.left, trackY, thumbX, trackY + trackH};
+            HBRUSH fillBrush = CreateSolidBrush(accent);
+            FillRect(dc, &filled, fillBrush);
+            DeleteObject(fillBrush);
+            int dotR = std::max(2, Scale(4, dpi));
+            RECT thumb = {thumbX - dotR, trackY - dotR, thumbX + dotR, trackY + trackH + dotR};
+            HBRUSH thumbBrush = CreateSolidBrush(accent);
+            oldBrush = SelectObject(dc, thumbBrush);
+            Ellipse(dc, thumb.left, thumb.top, thumb.right, thumb.bottom);
+            SelectObject(dc, oldBrush);
+            DeleteObject(thumbBrush);
         }
 
-        // Time text.
+        // Time text: small and dim, right-aligned under the seek bar.
         wchar_t timeText[64] = {};
         int posSec = static_cast<int>(state->mediaEnginePosition);
         int durSec = static_cast<int>(state->mediaEngineDuration);
         swprintf(timeText, 64, L"%02d:%02d / %02d:%02d", posSec / 60,
                  posSec % 60, durSec / 60, durSec % 60);
-        RECT timeRect = {seek.left, seek.top - Scale(18, dpi), seek.right,
-                         seek.top};
+        RECT timeRect = {seek.left, seek.top - Scale(16, dpi), seek.right, seek.top};
+        SetTextColor(dc, BlendColor(background, content, 55));
         DrawTextW(dc, timeText, -1, &timeRect,
                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-        // Volume bar.
+        // Volume bar: thin accent slider with a speaker/mute glyph.
         RECT vol = state->mediaVolumeRect;
-        HBRUSH volTrack = CreateSolidBrush(BlendColor(background, content, 25));
-        FillRect(dc, &vol, volTrack);
-        DeleteObject(volTrack);
+        int volTrackH = std::max(2, Scale(4, dpi));
+        int volTrackY = vol.top + (vol.bottom - vol.top - volTrackH) / 2;
+        RECT volTrack = {vol.left, volTrackY, vol.right, volTrackY + volTrackH};
+        HBRUSH volTrackBrush = CreateSolidBrush(BlendColor(background, content, 20));
+        FillRect(dc, &volTrack, volTrackBrush);
+        DeleteObject(volTrackBrush);
         int volX = vol.left + static_cast<int>((vol.right - vol.left) *
                                                state->mediaEngineVolume);
-        RECT volFilled = {vol.left, vol.top, volX, vol.bottom};
-        HBRUSH volFilledBrush = CreateSolidBrush(content);
+        RECT volFilled = {vol.left, volTrackY, volX, volTrackY + volTrackH};
+        HBRUSH volFilledBrush = CreateSolidBrush(accent);
         FillRect(dc, &volFilled, volFilledBrush);
         DeleteObject(volFilledBrush);
-        DrawTextW(dc, state->mediaEngineMuted ? L"Muted" : L"Vol", -1, &vol,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, BlendColor(background, content, 60));
+        const wchar_t* volLabel = state->mediaEngineMuted ? L"Mute" : L"Vol";
+        DrawTextW(dc, volLabel, -1, &vol,
+                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         return;
     }
 
@@ -5447,17 +5468,14 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                 ShowMediaLoading(state);
                 state->mediaPreview = true;
                 state->mediaPending = false;
-                std::wstring url = L"file:///";
-                for (wchar_t c : state->path) {
-                    if (c == L'\\') url += L'/';
-                    else url += c;
-                }
-                if (!StartHtmlPreview(state, url)) {
-                    Wh_Log(L"pdf: embedded browser failed for %s",
-                          state->path.c_str());
+                std::wstring pdfDiag;
+                if (!LoadPdfPreview(state, L".pdf", &pdfDiag)) {
+                    Wh_Log(L"pdf: handler unavailable for %s (%s)", state->path.c_str(),
+                          pdfDiag.c_str());
                     ClearMediaPreview(state);
                     state->mediaPreview = false;
-                    state->propNote = L"No PDF preview is available.";
+                    state->propNote =
+                        L"No PDF preview is available: " + pdfDiag + L".";
                 }
             }
             break;
