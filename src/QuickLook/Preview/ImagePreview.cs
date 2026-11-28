@@ -16,8 +16,7 @@ public sealed class ImagePreview : IPreviewHost
 
     public async Task LoadAsync(PreviewRequest request, CancellationToken ct)
     {
-        var bitmap = new BitmapImage();
-        await Task.Run(() => bitmap.UriSource = new Uri(request.FullPath), ct);
+        var bitmap = new BitmapImage(new Uri(request.FullPath));
         await Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().EnqueueAsync(() =>
         {
             _image = new Image { Source = bitmap, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform };

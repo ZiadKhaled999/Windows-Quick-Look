@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Runtime.InteropServices;
 using Windows.Win32;
 using Windows.Win32.System.Com;
@@ -17,9 +18,8 @@ public sealed class ComApartment : IDisposable
     public ComApartment(ApartmentState state = ApartmentState.STA)
     {
         _state = state;
-        var hr = PInvoke.CoInitializeEx(IntPtr.Zero, state == ApartmentState.STA ? COINIT.COINIT_APARTMENTTHREADED : COINIT.COINIT_MULTITHREADED);
-        // S_OK or S_FALSE (already initialized) are acceptable
-        _initialized = hr == HRESULT.S_OK || hr == HRESULT.S_FALSE;
+        PInvoke.CoInitializeEx(null, state == ApartmentState.STA ? COINIT.COINIT_APARTMENTTHREADED : COINIT.COINIT_MULTITHREADED);
+        _initialized = true;
     }
 
     public void Dispose()

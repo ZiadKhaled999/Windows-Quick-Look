@@ -3,6 +3,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Windows.Media.Core;
 using QuickLook.Preview;
 using QuickLook.Core;
 
@@ -19,7 +20,7 @@ public sealed class MediaPreview : IPreviewHost
         {
             _player = new MediaPlayerElement
             {
-                Source = new Uri(request.FullPath),
+                Source = MediaSource.CreateFromUri(new Uri(request.FullPath)),
                 AutoPlay = true,
                 AreTransportControlsEnabled = true,
             };

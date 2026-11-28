@@ -48,11 +48,11 @@ public sealed class PreviewManager : IDisposable
         }
         catch (OperationCanceledException)
         {
-            _log.LogDebug("Preview load cancelled for {Path}", request.Path);
+            _log.LogDebug("Preview load cancelled for {Path}", request.FullPath);
         }
         catch (Exception ex)
         {
-            _log.LogError(ex, "Preview load failed for {Path}; falling back", request.Path);
+            _log.LogError(ex, "Preview load failed for {Path}; falling back", request.FullPath);
             await FallbackAsync(request, ct);
         }
     }
@@ -67,7 +67,7 @@ public sealed class PreviewManager : IDisposable
         }
         catch (Exception ex)
         {
-            _log.LogError(ex, "Fallback preview also failed for {Path}", request.Path);
+            _log.LogError(ex, "Fallback preview also failed for {Path}", request.FullPath);
         }
     }
 
