@@ -5666,29 +5666,201 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                                             md.data(), wlen);
                     }
                 }
-                // Minimal Markdown -> HTML.
-                std::wstring html = L"<!DOCTYPE html><html><head><meta charset='utf-8'><style>body{font-family:Segoe UI,sans-serif;padding:16px;}pre{white-space:pre-wrap;}code{background:#eee;padding:2px 4px;}</style></head><body>";
-                // Headings
-                size_t i = 0;
-                std::wstring line;
-                auto flush = [&]() {
-                    if (line.empty()) return;
-                    if (line.rfind(L"# ", 0) == 0) {
-                        html += L"<h1>" + line.substr(2) + L"</h1>";
-                    } else if (line.rfind(L"## ", 0) == 0) {
-                        html += L"<h2>" + line.substr(3) + L"</h2>";
-                    } else if (line.rfind(L"### ", 0) == 0) {
-                        html += L"<h3>" + line.substr(4) + L"</h3>";
-                    } else {
-                        html += L"<p>" + line + L"</p>";
+                // Markdown -> HTML with an Obsidian-inspired stylesheet.
+                std::wstring html = L"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                    L"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                    L"<style>"
+                    L":root{color-scheme:light dark;}"
+                    L"body{font-family:'Segoe UI',system-ui,-apple-system,sans-serif;font-size:16px;line-height:1.7;"
+                    L"max-width:820px;margin:0 auto;padding:24px 32px;color:#1e1e1e;background:#ffffff;}"
+                    L"@media(prefers-color-scheme:dark){body{color:#dcddde;background:#1e1e1e;}}"
+                    L"h1,h2,h3,h4,h5,h6{font-weight:600;line-height:1.3;margin:1.6em 0 .6em;color:#1e1e1e;}"
+                    L"@media(prefers-color-scheme:dark){h1,h2,h3,h4,h5,h6{color:#e8e8e8;}}"
+                    L"h1{font-size:2em;border-bottom:1px solid #e0e0e0;padding-bottom:.3em;}"
+                    L"h2{font-size:1.6em;border-bottom:1px solid #e0e0e0;padding-bottom:.25em;}"
+                    L"h3{font-size:1.3em;}h4{font-size:1.15em;}h5{font-size:1.05em;}h6{font-size:1em;color:#666;}"
+                    L"p{margin:.8em 0;}"
+                    L"a{color:#4a9eff;text-decoration:none;}a:hover{text-decoration:underline;}"
+                    L"code{font-family:'Cascadia Code','Consolas',monospace;font-size:.88em;"
+                    L"background:rgba(127,127,127,.15);padding:.15em .35em;border-radius:4px;}"
+                    L"pre{background:#f4f4f4;border-radius:8px;padding:14px 16px;overflow-x:auto;margin:1em 0;"
+                    L"font-family:'Cascadia Code','Consolas',monospace;font-size:.88em;line-height:1.5;}"
+                    L"@media(prefers-color-scheme:dark){pre{background:#2a2a2a;}}"
+                    L"pre code{background:none;padding:0;}"
+                    L"blockquote{border-left:3px solid #888;margin:1em 0;padding:.4em 1em;color:#555;font-style:italic;}"
+                    L"@media(prefers-color-scheme:dark){blockquote{color:#aaa;border-color:#555;}}"
+                    L"ul,ol{margin:.6em 0;padding-left:1.6em;}li{margin:.3em 0;}"
+                    L"hr{border:none;border-top:1px solid #ddd;margin:1.5em 0;}"
+                    L"@media(prefers-color-scheme:dark){hr{border-color:#333;}}"
+                    L"table{border-collapse:collapse;margin:1em 0;width:100%;}"
+                    L"th,td{border:1px solid #ddd;padding:8px 12px;}th{background:#f0f0f0;font-weight:600;}"
+                    L"@media(prefers-color-scheme:dark){th,td{border-color:#333;}th{background:#2a2a2a;}}"
+                    L"img{max-width:100%;border-radius:6px;}"
+                    L".task{list-style:none;margin-left:-1.2em;}"
+                    L"</style></head><body>";
+
+                // Helper: escape HTML special chars.
+                auto esc = [](const std::wstring& s) {
+                    std::wstring out;
+                    for (wchar_t c : s) {
+                        if (c == L'<') out += L"&lt;";
+                        else if (c == L'>') out += L"&gt;";
+                        else if (c == L'&') out += L"&amp;";
+                        else out += c;
                     }
-                    line.clear();
+                    return out;
                 };
+                // Inline formatting: bold, italic, code, links.
+                auto inlineFmt = [&](const std::wstring& s) {
+                    std::wstring out = esc(s);
+                    // inline code
+                    size_t pos = 0;
+                    // Simple replacements for **bold**, *italic*, `code`, [text](url)
+                    // We'll do a lightweight scan.
+                    std::wstring res;
+                    size_t i = 0;
+                    while (i < out.size()) {
+                        if (i + 1 < out.size() && out[i] == L'*' && out[i+1] == L'*') {
+                            size_t j = out.find(L"**", i + 2);
+                            if (j != std::wstring::npos) {
+                                res += L"<strong>" + out.substr(i + 2, j - i - 2) + L"</strong>";
+                                i = j + 2;
+                                continue;
+                            }
+                        }
+                        if (out[i] == L'`') {
+                            size_t j = out.find(L'`', i + 1);
+                            if (j != std::wstring::npos) {
+                                res += L"<code>" + out.substr(i + 1, j - i - 1) + L"</code>";
+                                i = j + 1;
+                                continue;
+                            }
+                        }
+                        if (out[i] == L'*') {
+                            size_t j = out.find(L'*', i + 1);
+                            if (j != std::wstring::npos && j > i + 1) {
+                                res += L"<em>" + out.substr(i + 1, j - i - 1) + L"</em>";
+                                i = j + 1;
+                                continue;
+                            }
+                        }
+                        res += out[i];
+                        i++;
+                    }
+                    return res;
+                };
+
+                // Block-level parse.
+                std::vector<std::wstring> lines;
+                std::wstring cur;
                 for (wchar_t c : md) {
-                    if (c == L'\n') flush();
-                    else line += c;
+                    if (c == L'\n') { lines.push_back(cur); cur.clear(); }
+                    else if (c != L'\r') cur += c;
                 }
-                flush();
+                if (!cur.empty() || !lines.empty()) lines.push_back(cur);
+
+                bool inCode = false;
+                bool inList = false;
+                bool inQuote = false;
+                for (size_t li = 0; li < lines.size(); li++) {
+                    const std::wstring& ln = lines[li];
+                    std::wstring trimmed = ln;
+                    // trim leading spaces
+                    size_t start = trimmed.find_first_not_of(L" \t");
+                    if (start == std::wstring::npos) trimmed.clear();
+                    else trimmed = trimmed.substr(start);
+
+                    // Fenced code block
+                    if (trimmed.rfind(L"```", 0) == 0) {
+                        if (!inCode) {
+                            inCode = true;
+                            html += L"<pre><code>";
+                        } else {
+                            inCode = false;
+                            html += L"</code></pre>";
+                        }
+                        continue;
+                    }
+                    if (inCode) {
+                        html += esc(ln) + L"\n";
+                        continue;
+                    }
+
+                    // Empty line: close open blocks
+                    if (trimmed.empty()) {
+                        if (inList) { html += L"</ul>"; inList = false; }
+                        if (inQuote) { html += L"</blockquote>"; inQuote = false; }
+                        continue;
+                    }
+
+                    // Horizontal rule
+                    if (trimmed == L"---" || trimmed == L"***" || trimmed == L"___") {
+                        if (inList) { html += L"</ul>"; inList = false; }
+                        html += L"<hr/>";
+                        continue;
+                    }
+
+                    // Headings
+                    if (trimmed.rfind(L"#", 0) == 0) {
+                        size_t hashes = 0;
+                        while (hashes < trimmed.size() && trimmed[hashes] == L'#') hashes++;
+                        if (hashes <= 6 && (hashes == trimmed.size() || trimmed[hashes] == L' ')) {
+                            if (inList) { html += L"</ul>"; inList = false; }
+                            if (inQuote) { html += L"</blockquote>"; inQuote = false; }
+                            std::wstring text = (hashes < trimmed.size()) ? trimmed.substr(hashes + (trimmed[hashes]==L' '?1:0)) : L"";
+                            html += L"<h" + std::to_wstring(hashes) + L">" + inlineFmt(text) + L"</h" + std::to_wstring(hashes) + L">";
+                            continue;
+                        }
+                    }
+
+                    // Blockquote
+                    if (trimmed.rfind(L"> ", 0) == 0 || trimmed == L">") {
+                        std::wstring text = (trimmed.size() > 2) ? trimmed.substr(2) : L"";
+                        if (!inQuote) { if (inList){html+=L"</ul>";inList=false;} html += L"<blockquote>"; inQuote = true; }
+                        html += L"<p>" + inlineFmt(text) + L"</p>";
+                        continue;
+                    } else if (inQuote) {
+                        html += L"</blockquote>"; inQuote = false;
+                    }
+
+                    // Unordered list
+                    if (trimmed.rfind(L"- ", 0) == 0 || trimmed.rfind(L"* ", 0) == 0 || trimmed.rfind(L"+ ", 0) == 0) {
+                        std::wstring text = trimmed.substr(2);
+                        bool task = false;
+                        if (text.rfind(L"[ ] ", 0) == 0 || text.rfind(L"[x] ", 0) == 0 || text.rfind(L"[X] ", 0) == 0) {
+                            task = true;
+                            bool checked = (text[1] == L'x' || text[1] == L'X');
+                            text = text.substr(4);
+                            if (!inList) { html += L"<ul>"; inList = true; }
+                            html += L"<li class='task'>" + std::wstring(checked?L"\u2611 ":L"\u2610 ") + inlineFmt(text) + L"</li>";
+                        } else {
+                            if (!inList) { html += L"<ul>"; inList = true; }
+                            html += L"<li>" + inlineFmt(text) + L"</li>";
+                        }
+                        continue;
+                    }
+
+                    // Ordered list
+                    if (trimmed.size() > 2 && trimmed[0] >= L'0' && trimmed[0] <= L'9') {
+                        size_t dot = trimmed.find(L". ");
+                        if (dot != std::wstring::npos && dot <= 3) {
+                            std::wstring text = trimmed.substr(dot + 2);
+                            if (!inList) { html += L"<ol>"; inList = true; }
+                            html += L"<li>" + inlineFmt(text) + L"</li>";
+                            continue;
+                        }
+                    }
+
+                    // Close list if a non-list line appears
+                    if (inList) { html += L"</ul>"; inList = false; }
+
+                    // Paragraph
+                    html += L"<p>" + inlineFmt(trimmed) + L"</p>";
+                }
+                if (inCode) html += L"</code></pre>";
+                if (inList) html += L"</ul>";
+                if (inQuote) html += L"</blockquote>";
+
                 html += L"</body></html>";
                 // Write temp file.
                 wchar_t tempPath[MAX_PATH] = {};
