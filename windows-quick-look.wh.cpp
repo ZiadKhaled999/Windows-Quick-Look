@@ -226,6 +226,8 @@ Copyright (c) 2026-present Ziad Khaled.
 #include <string>
 #include <string_view>
 #include <vector>
+#include <regex>
+#include <sstream>
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -367,6 +369,7 @@ struct FolderEntry {
 };
 
 class NavigationEvents;
+class HtmlNavigationEvents;
 
 struct PanelState {
     HWND top = nullptr;
@@ -450,6 +453,12 @@ struct PanelState {
     bool textTruncated = false;
     std::wstring textEncoding;
 
+    // Markdown source/render toggle state.
+    bool markdownFile = false;
+    bool markdownSource = false;
+    RECT mdToggleRect = {};
+    int mdToggleHover = -1;
+
     // Image, video frame, PDF page or audio art.
     bool mediaPreview = false;
     HBITMAP mediaBitmap = nullptr;
@@ -475,6 +484,9 @@ struct PanelState {
     int fontResourceCount = 0;
     IWebBrowser2* htmlBrowser = nullptr;
     HWND htmlWindow = nullptr;
+    IConnectionPoint* htmlNavPoint = nullptr;
+    DWORD htmlNavCookie = 0;
+    class HtmlNavigationEvents* htmlNavEvents = nullptr;
     int mediaWidth = 0;
     int mediaHeight = 0;
     // Image zoom and pan. 0 means fit to the panel; 1.0 is the real size, so a
@@ -596,6 +608,782 @@ static std::atomic<bool> g_reflowColumns{true};
 // Auto follows the Windows app mode; Light and Dark force a fixed palette.
 // The palette in use, so the content text never depends on the sampled background.
 static std::atomic<bool> g_panelDark{false};
+
+// ---------------------------------------------------------------------------
+// Markdown -> HTML (Obsidian-style), native C++17, no external deps.
+// ---------------------------------------------------------------------------
+static std::wstring ColorToCss(COLORREF color) {
+    if (color == CLR_INVALID) color = RGB(128, 128, 128);
+    wchar_t buf[16];
+    swprintf(buf, 16, L"#%02X%02X%02X", GetRValue(color), GetGValue(color),
+             GetBValue(color));
+    return buf;
+}
+
+static std::wstring EscapeHtml(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t c : s) {
+        if (c == L'<') out += L"&lt;";
+        else if (c == L'>') out += L"&gt;";
+        else if (c == L'&') out += L"&amp;";
+        else if (c == L'"') out += L"&quot;";
+        else out += c;
+    }
+    return out;
+}
+
+static std::wstring Trim(const std::wstring& s) {
+    size_t a = s.find_first_not_of(L" \t\r\n");
+    if (a == std::wstring::npos) return L"";
+    size_t b = s.find_last_not_of(L" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+static std::wstring HighlightCode(const std::wstring& lang, const std::wstring& code) {
+    std::wstring kwlist =
+        L"if else for while do return class struct int void bool char double float "
+        L"const static inline public private protected virtual override new delete "
+        L"true false nullptr this namespace using typedef enum switch case break "
+        L"continue default sizeof";
+    std::wstring l = lang;
+    for (auto& ch : l) ch = (wchar_t)towlower(ch);
+    if (l == L"python" || l == L"py") {
+        kwlist = L"def class if elif else for while return import from as True False None "
+                 L"and or not in is lambda pass break continue try except finally with";
+    } else if (l == L"js" || l == L"ts" || l == L"javascript" || l == L"typescript") {
+        kwlist = L"function const let var if else for while return class extends implements "
+                 L"import export default async await try catch finally new this true false null";
+    }
+    std::wistringstream ss(kwlist);
+    std::wstring word;
+    std::wstring out = code;
+    while (ss >> word) {
+        std::wregex re(L"\b" + word + L"\b");
+        out = std::regex_replace(out, re, L"<span class=\"kw\">" + word + L"</span>");
+    }
+    return out;
+}
+
+
+static std::wstring UrlEncode(const std::wstring& s) {
+    std::wstring out;
+    for (wchar_t c : s) {
+        if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+            (c >= L'0' && c <= L'9') || c == L'-' || c == L'_' ||
+            c == L'.' || c == L'~' || c == L'/') {
+            out += c;
+        } else if (c == L' ') {
+            out += L"%20";
+        } else {
+            wchar_t buf[8];
+            swprintf(buf, 8, L"%%%02X", (unsigned)c & 0xFF);
+            out += buf;
+        }
+    }
+    return out;
+}
+
+static std::wstring ResolveImageUrl(const std::wstring& path,
+                                   const std::wstring& baseDir) {
+    std::wstring p = Trim(path);
+    if (p.empty()) return p;
+    // strip quotes
+    if (p.size() >= 2 && ((p.front() == L'"' && p.back() == L'"') ||
+                           (p.front() == L'\'' && p.back() == L'\''))) {
+        p = p.substr(1, p.size() - 2);
+    }
+    if (p.rfind(L"http://", 0) == 0 || p.rfind(L"https://", 0) == 0 ||
+        p.rfind(L"file://", 0) == 0 || p.rfind(L"data:", 0) == 0) {
+        return p;
+    }
+    std::wstring full = baseDir;
+    if (!full.empty() && full.back() != L'\\' && full.back() != L'/') full += L'\\';
+    full += p;
+    std::wstring url = L"file:///";
+    for (wchar_t c : full) {
+        if (c == L'\\') url += L'/';
+        else url += c;
+    }
+    // encode spaces
+    std::wstring out;
+    for (wchar_t c : url) {
+        if (c == L' ') out += L"%20";
+        else out += c;
+    }
+    return out;
+}
+
+static std::wstring RenderInline(const std::wstring& text,
+                                const std::wstring& baseDir);
+
+static bool IsTagChar(wchar_t c) {
+    return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+           (c >= L'0' && c <= L'9') || c == L'_' || c == L'-' || c == L'/';
+}
+
+static std::wstring RenderInline(const std::wstring& text,
+                                const std::wstring& baseDir) {
+    std::wstring res;
+    size_t i = 0;
+    size_t n = text.size();
+    while (i < n) {
+        // inline code
+        if (text[i] == L'`') {
+            size_t j = text.find(L'`', i + 1);
+            if (j != std::wstring::npos) {
+                res += L"<code>" + EscapeHtml(text.substr(i + 1, j - i - 1)) + L"</code>";
+                i = j + 1;
+                continue;
+            }
+        }
+        // image embed ![[...]]
+        if (i + 2 < n && text[i] == L'!' && text[i + 1] == L'[' && text[i + 2] == L'[') {
+            size_t j = text.find(L"]]", i + 3);
+            if (j != std::wstring::npos) {
+                std::wstring inner = text.substr(i + 3, j - i - 3);
+                // optional size |300
+                std::wstring path = inner;
+                size_t pipe = inner.find(L'|');
+                if (pipe != std::wstring::npos) path = inner.substr(0, pipe);
+                std::wstring url = ResolveImageUrl(path, baseDir);
+                res += L"<img src=\"" + url + L"\" alt=\"" + EscapeHtml(path) + L"\" />";
+                i = j + 2;
+                continue;
+            }
+        }
+        // image ![alt](path)
+        if (i + 1 < n && text[i] == L'!' && text[i + 1] == L'[') {
+            size_t cb = text.find(L']', i + 2);
+            if (cb != std::wstring::npos && cb + 1 < n && text[cb + 1] == L'(') {
+                size_t cp = text.find(L')', cb + 2);
+                if (cp != std::wstring::npos) {
+                    std::wstring alt = text.substr(i + 2, cb - i - 2);
+                    std::wstring path = text.substr(cb + 2, cp - cb - 2);
+                    std::wstring url = ResolveImageUrl(path, baseDir);
+                    res += L"<img src=\"" + url + L"\" alt=\"" + EscapeHtml(alt) + L"\" />";
+                    i = cp + 1;
+                    continue;
+                }
+            }
+        }
+        // wiki link [[Page]] or [[Page|Alias]]
+        if (i + 1 < n && text[i] == L'[' && text[i + 1] == L'[') {
+            size_t j = text.find(L"]]", i + 2);
+            if (j != std::wstring::npos) {
+                std::wstring inner = text.substr(i + 2, j - i - 2);
+                std::wstring page = inner;
+                std::wstring alias = inner;
+                size_t pipe = inner.find(L'|');
+                if (pipe != std::wstring::npos) {
+                    page = inner.substr(0, pipe);
+                    alias = inner.substr(pipe + 1);
+                }
+                res += L"<a class=\"wikilink\" href=\"obsidian://open?file=" +
+                       UrlEncode(page) + L"\">" + RenderInline(alias, baseDir) + L"</a>";
+                i = j + 2;
+                continue;
+            }
+        }
+        // markdown link [text](url)
+        if (text[i] == L'[') {
+            size_t cb = text.find(L']', i + 1);
+            if (cb != std::wstring::npos && cb + 1 < n && text[cb + 1] == L'(') {
+                size_t cp = text.find(L')', cb + 2);
+                if (cp != std::wstring::npos) {
+                    std::wstring label = text.substr(i + 1, cb - i - 1);
+                    std::wstring url = text.substr(cb + 2, cp - cb - 2);
+                    res += L"<a href=\"" + EscapeHtml(url) + L"\">" + RenderInline(label, baseDir) + L"</a>";
+                    i = cp + 1;
+                    continue;
+                }
+            }
+        }
+        // math block inline $$...$$
+        if (i + 1 < n && text[i] == L'$' && text[i + 1] == L'$') {
+            size_t j = text.find(L"$$", i + 2);
+            if (j != std::wstring::npos) {
+                res += L"<span class=\"math-block\">" + EscapeHtml(text.substr(i + 2, j - i - 2)) + L"</span>";
+                i = j + 2;
+                continue;
+            }
+        }
+        // inline math $...$
+        if (text[i] == L'$') {
+            size_t j = text.find(L'$', i + 1);
+            if (j != std::wstring::npos && j > i + 1) {
+                res += L"<span class=\"math\">" + EscapeHtml(text.substr(i + 1, j - i - 1)) + L"</span>";
+                i = j + 1;
+                continue;
+            }
+        }
+        // bold italic ***
+        if (i + 2 < n && text[i] == L'*' && text[i + 1] == L'*' && text[i + 2] == L'*') {
+            size_t j = text.find(L"***", i + 3);
+            if (j != std::wstring::npos) {
+                res += L"<strong><em>" + RenderInline(text.substr(i + 3, j - i - 3), baseDir) + L"</em></strong>";
+                i = j + 3;
+                continue;
+            }
+        }
+        // bold **
+        if (i + 1 < n && text[i] == L'*' && text[i + 1] == L'*') {
+            size_t j = text.find(L"**", i + 2);
+            if (j != std::wstring::npos) {
+                res += L"<strong>" + RenderInline(text.substr(i + 2, j - i - 2), baseDir) + L"</strong>";
+                i = j + 2;
+                continue;
+            }
+        }
+        // strikethrough ~~
+        if (i + 1 < n && text[i] == L'~' && text[i + 1] == L'~') {
+            size_t j = text.find(L"~~", i + 2);
+            if (j != std::wstring::npos) {
+                res += L"<del>" + RenderInline(text.substr(i + 2, j - i - 2), baseDir) + L"</del>";
+                i = j + 2;
+                continue;
+            }
+        }
+        // highlight ==
+        if (i + 1 < n && text[i] == L'=' && text[i + 1] == L'=') {
+            size_t j = text.find(L"==", i + 2);
+            if (j != std::wstring::npos) {
+                res += L"<mark>" + RenderInline(text.substr(i + 2, j - i - 2), baseDir) + L"</mark>";
+                i = j + 2;
+                continue;
+            }
+        }
+        // italic * or _
+        if (text[i] == L'*' || text[i] == L'_') {
+            wchar_t m = text[i];
+            size_t j = text.find(m, i + 1);
+            if (j != std::wstring::npos && j > i + 1) {
+                res += L"<em>" + RenderInline(text.substr(i + 1, j - i - 1), baseDir) + L"</em>";
+                i = j + 1;
+                continue;
+            }
+        }
+        // footnote ref [^id]
+        if (i + 1 < n && text[i] == L'[' && text[i + 1] == L'^') {
+            size_t cb = text.find(L']', i + 2);
+            if (cb != std::wstring::npos) {
+                std::wstring id = text.substr(i + 2, cb - i - 2);
+                res += L"<sup><a href=\"#fn-" + EscapeHtml(id) + L"\" class=\"footref\">" + EscapeHtml(id) + L"</a></sup>";
+                i = cb + 1;
+                continue;
+            }
+        }
+        // tag #tag
+        if (text[i] == L'#') {
+            bool boundary = (i == 0) || (text[i - 1] == L' ' || text[i - 1] == L'\t' ||
+                                          text[i - 1] == L'(' || text[i - 1] == L'[');
+            if (boundary && i + 1 < n && IsTagChar(text[i + 1])) {
+                size_t j = i + 1;
+                while (j < n && IsTagChar(text[j])) j++;
+                std::wstring tag = text.substr(i, j - i);
+                res += L"<span class=\"tag\">" + EscapeHtml(tag) + L"</span>";
+                i = j;
+                continue;
+            }
+        }
+        // plain char
+        if (text[i] == L'<') res += L"&lt;";
+        else if (text[i] == L'>') res += L"&gt;";
+        else if (text[i] == L'&') res += L"&amp;";
+        else res += text[i];
+        i++;
+    }
+    return res;
+}
+
+static std::wstring RenderMarkdownToHtml(const std::wstring& md, const PanelState* state) {
+    bool dark = g_panelDark.load();
+    COLORREF bg = (state && state->background != CLR_INVALID) ? state->background
+                  : (dark ? RGB(30, 30, 30) : RGB(255, 255, 255));
+    COLORREF text = (state && state->text != CLR_INVALID) ? state->text
+                  : (dark ? RGB(220, 221, 222) : RGB(30, 30, 30));
+    COLORREF accent = (state && state->accent != CLR_INVALID) ? state->accent
+                    : RGB(0, 120, 215);
+
+    std::wstring baseDir;
+    if (state && !state->path.empty()) {
+        size_t slash = state->path.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) baseDir = state->path.substr(0, slash);
+    }
+
+    std::vector<std::wstring> lines;
+    std::wstring cur;
+    for (wchar_t c : md) {
+        if (c == L'\n') { lines.push_back(cur); cur.clear(); }
+        else if (c != L'\r') cur += c;
+    }
+    if (!cur.empty() || !lines.empty()) lines.push_back(cur);
+
+    std::wstring body;
+
+    // YAML frontmatter
+    size_t idx = 0;
+    if (!lines.empty() && Trim(lines[0]) == L"---") {
+        size_t endfm = std::wstring::npos;
+        for (size_t j = 1; j < lines.size(); j++) {
+            if (Trim(lines[j]) == L"---") { endfm = j; break; }
+        }
+        if (endfm != std::wstring::npos) {
+            body += L"<details class=\"properties\" open><summary>Properties</summary><table class=\"props\">";
+            for (size_t j = 1; j < endfm; j++) {
+                const std::wstring& ln = lines[j];
+                size_t colon = ln.find(L':');
+                if (colon == std::wstring::npos) continue;
+                std::wstring key = Trim(ln.substr(0, colon));
+                std::wstring val = Trim(ln.substr(colon + 1));
+                body += L"<tr><th>" + EscapeHtml(key) + L"</th><td>" + RenderInline(val, baseDir) + L"</td></tr>";
+            }
+            body += L"</table></details>";
+            idx = endfm + 1;
+        }
+    }
+
+    struct ListFrame { int indent; bool ordered; };
+    std::vector<ListFrame> listStack;
+    auto closeListsTo = [&](int indent) {
+        while (!listStack.empty() && listStack.back().indent > indent) {
+            if (listStack.back().ordered) body += L"</ol>";
+            else body += L"</ul>";
+            listStack.pop_back();
+        }
+    };
+    auto closeAllLists = [&]() { closeListsTo(-1); };
+
+    bool inCode = false;
+    std::wstring codeLang;
+    std::wstring codeBuf;
+
+    bool inQuote = false;
+    std::vector<std::wstring> quoteLines;
+    auto flushQuote = [&]() {
+        if (!inQuote) return;
+        std::wstring first = quoteLines.empty() ? L"" : Trim(quoteLines[0]);
+        std::wstring calloutType;
+        std::wstring calloutTitle;
+        size_t q0 = first.find(L"[!");
+        if (q0 != std::wstring::npos) {
+            size_t close = first.find(L']', q0);
+            if (close != std::wstring::npos) {
+                calloutType = first.substr(q0 + 2, close - q0 - 2);
+                std::wstring rest = Trim(first.substr(close + 1));
+                calloutTitle = rest.empty() ? calloutType : rest;
+            }
+        }
+        if (!calloutType.empty()) {
+            std::wstring icon;
+            std::wstring t = calloutType;
+            // uppercase compare
+            std::wstring up = t;
+            for (auto& ch : up) ch = (wchar_t)towupper(ch);
+            if (up == L"NOTE") icon = L"\u2139\uFE0F ";
+            else if (up == L"TIP") icon = L"\u2705 ";
+            else if (up == L"WARNING") icon = L"\u26A0\uFE0F ";
+            else if (up == L"IMPORTANT") icon = L"\u2757 ";
+            else if (up == L"CAUTION") icon = L"\u{1F6D1} ";
+            else if (up == L"QUOTE") icon = L"\u275D ";
+            body += L"<div class=\"callout callout-" + EscapeHtml(calloutType) + L"\">";
+            body += L"<div class=\"callout-title\">" + icon + EscapeHtml(calloutTitle) + L"</div>";
+            body += L"<div class=\"callout-content\">";
+            for (size_t q = 1; q < quoteLines.size(); q++) {
+                if (!quoteLines[q].empty())
+                    body += L"<p>" + RenderInline(quoteLines[q], baseDir) + L"</p>";
+            }
+            if (quoteLines.size() <= 1 && calloutTitle != calloutType) {
+                // title only, no content
+            }
+            body += L"</div></div>";
+        } else {
+            body += L"<blockquote>";
+            for (const auto& ql : quoteLines) {
+                if (!ql.empty()) body += L"<p>" + RenderInline(ql, baseDir) + L"</p>";
+            }
+            body += L"</blockquote>";
+        }
+        quoteLines.clear();
+        inQuote = false;
+    };
+
+    struct Footnote { std::wstring id; std::wstring text; };
+    std::vector<Footnote> footnotes;
+
+    auto isSpecialStart = [&](const std::wstring& t) -> bool {
+        if (t.empty()) return true;
+        if (t.rfind(L"```", 0) == 0) return true;
+        if (t.rfind(L"$$", 0) == 0) return true;
+        if (t.rfind(L"#", 0) == 0) {
+            size_t h = 0;
+            while (h < t.size() && t[h] == L'#') h++;
+            if (h >= 1 && h <= 6 && (h == t.size() || t[h] == L' ')) return true;
+        }
+        if (t == L"---" || t == L"***" || t == L"___") return true;
+        if (t.rfind(L">", 0) == 0) return true;
+        if (t.rfind(L"- ", 0) == 0 || t.rfind(L"* ", 0) == 0 || t.rfind(L"+ ", 0) == 0) return true;
+        // ordered
+        {
+            size_t dot = t.find(L". ");
+            if (dot != std::wstring::npos && dot <= 3) {
+                bool allDigits = dot > 0;
+                for (size_t d = 0; d < dot; d++) if (t[d] < L'0' || t[d] > L'9') { allDigits = false; break; }
+                if (allDigits) return true;
+            }
+        }
+        if (t.find(L'|') != std::wstring::npos) return true; // possible table
+        if (t.rfind(L"[^", 0) == 0) {
+            size_t c = t.find(L"]:");
+            if (c != std::wstring::npos) return true;
+        }
+        return false;
+    };
+
+    auto isTableSeparator = [&](const std::wstring& line) -> bool {
+        std::wstring t = Trim(line);
+        if (t.find(L'|') == std::wstring::npos) return false;
+        std::vector<std::wstring> cells;
+        // split
+        std::wstring cell;
+        for (wchar_t ch : t) {
+            if (ch == L'|') { cells.push_back(cell); cell.clear(); }
+            else cell += ch;
+        }
+        cells.push_back(cell);
+        // drop empty first/last
+        if (!cells.empty() && Trim(cells.front()).empty()) cells.erase(cells.begin());
+        if (!cells.empty() && Trim(cells.back()).empty()) cells.pop_back();
+        if (cells.empty()) return false;
+        for (auto& cll : cells) {
+            std::wstring c = Trim(cll);
+            if (c.empty()) return false;
+            // must be dashes with optional colons
+            bool ok = true;
+            bool hasDash = false;
+            for (wchar_t ch : c) {
+                if (ch == L'-') hasDash = true;
+                else if (ch != L':' && ch != L' ') { ok = false; break; }
+            }
+            if (!ok || !hasDash) return false;
+        }
+        return true;
+    };
+
+    size_t i = idx;
+    while (i < lines.size()) {
+        const std::wstring& rawLine = lines[i];
+        std::wstring trimmed = Trim(rawLine);
+        size_t lead = rawLine.find_first_not_of(L" \t");
+        if (lead == std::wstring::npos) lead = rawLine.size();
+        int indent = (int)lead;
+
+        if (trimmed.empty()) {
+            flushQuote();
+            closeAllLists();
+            i++;
+            continue;
+        }
+
+        // fenced code
+        if (trimmed.rfind(L"```", 0) == 0) {
+            flushQuote();
+            closeAllLists();
+            if (!inCode) {
+                inCode = true;
+                codeLang = Trim(trimmed.substr(3));
+                codeBuf.clear();
+            } else {
+                inCode = false;
+                std::wstring escCode = EscapeHtml(codeBuf);
+                if (!escCode.empty() && escCode.back() == L'\n') escCode.pop_back();
+                std::wstring langBadge;
+                if (!codeLang.empty()) langBadge = L"<span class=\"code-lang\">" + EscapeHtml(codeLang) + L"</span>";
+                std::wstring highlighted = HighlightCode(codeLang, escCode);
+                body += L"<pre>" + langBadge + L"<code>" + highlighted + L"</code></pre>";
+            }
+            i++;
+            continue;
+        }
+        if (inCode) {
+            codeBuf += rawLine + L"\n";
+            i++;
+            continue;
+        }
+
+        // math block
+        if (trimmed.rfind(L"$$", 0) == 0) {
+            flushQuote();
+            closeAllLists();
+            if (trimmed.size() > 4 && trimmed.rfind(L"$$", trimmed.size() - 2) == trimmed.size() - 2) {
+                std::wstring content = trimmed.substr(2, trimmed.size() - 4);
+                body += L"<div class=\"math-block\">" + EscapeHtml(Trim(content)) + L"</div>";
+                i++;
+                continue;
+            } else {
+                // collect
+                std::wstring content;
+                size_t j = i + 1;
+                for (; j < lines.size(); j++) {
+                    if (lines[j].find(L"$$") != std::wstring::npos) break;
+                    if (!content.empty()) content += L"\n";
+                    content += lines[j];
+                }
+                if (j < lines.size()) {
+                    std::wstring last = lines[j];
+                    size_t pos = last.find(L"$$");
+                    if (pos != std::wstring::npos) {
+                        if (pos > 0) {
+                            if (!content.empty()) content += L"\n";
+                            content += last.substr(0, pos);
+                        }
+                    }
+                }
+                body += L"<div class=\"math-block\">" + EscapeHtml(Trim(content)) + L"</div>";
+                i = (j < lines.size()) ? j + 1 : lines.size();
+                continue;
+            }
+        }
+
+        // heading
+        if (trimmed.rfind(L"#", 0) == 0) {
+            size_t hashes = 0;
+            while (hashes < trimmed.size() && trimmed[hashes] == L'#') hashes++;
+            if (hashes >= 1 && hashes <= 6 && (hashes == trimmed.size() || trimmed[hashes] == L' ')) {
+                flushQuote();
+                closeAllLists();
+                std::wstring text = (hashes < trimmed.size()) ? Trim(trimmed.substr(hashes)) : L"";
+                body += L"<h" + std::to_wstring(hashes) + L">" + RenderInline(text, baseDir) + L"</h" + std::to_wstring(hashes) + L">";
+                i++;
+                continue;
+            }
+        }
+
+        // horizontal rule
+        if (trimmed == L"---" || trimmed == L"***" || trimmed == L"___") {
+            flushQuote();
+            closeAllLists();
+            body += L"<hr/>";
+            i++;
+            continue;
+        }
+
+        // footnote definition
+        if (trimmed.rfind(L"[^", 0) == 0) {
+            size_t cpos = trimmed.find(L"]:");
+            if (cpos != std::wstring::npos) {
+                flushQuote();
+                closeAllLists();
+                std::wstring id = trimmed.substr(2, cpos - 2);
+                std::wstring ftext = Trim(trimmed.substr(cpos + 2));
+                footnotes.push_back({id, ftext});
+                i++;
+                continue;
+            }
+        }
+
+        // blockquote
+        if (trimmed.rfind(L">", 0) == 0) {
+            if (!inQuote) {
+                flushQuote();
+                closeAllLists();
+                inQuote = true;
+                quoteLines.clear();
+            }
+            std::wstring q = trimmed;
+            if (q.rfind(L"> ", 0) == 0) q = q.substr(2);
+            else if (q.size() > 1 && q[0] == L'>') q = q.substr(1);
+            quoteLines.push_back(Trim(q));
+            i++;
+            continue;
+        } else if (inQuote) {
+            flushQuote();
+        }
+
+        // table
+        if (i + 1 < lines.size() && trimmed.find(L'|') != std::wstring::npos &&
+            isTableSeparator(lines[i + 1])) {
+            flushQuote();
+            closeAllLists();
+            // parse header
+            auto splitCells = [&](const std::wstring& line) {
+                std::vector<std::wstring> cells;
+                std::wstring cell;
+                std::wstring t = Trim(line);
+                // strip leading/trailing pipe
+                if (!t.empty() && t.front() == L'|') t.erase(t.begin());
+                if (!t.empty() && t.back() == L'|') t.pop_back();
+                std::wstring c;
+                for (wchar_t ch : t) {
+                    if (ch == L'|') { cells.push_back(Trim(c)); c.clear(); }
+                    else c += ch;
+                }
+                cells.push_back(Trim(c));
+                return cells;
+            };
+            std::vector<std::wstring> header = splitCells(trimmed);
+            std::vector<std::wstring> sep = splitCells(lines[i + 1]);
+            std::vector<int> align(sep.size(), 0); // 0 left,1 center,2 right
+            for (size_t s = 0; s < sep.size(); s++) {
+                std::wstring c = sep[s];
+                bool left = !c.empty() && c.front() == L':';
+                bool right = !c.empty() && c.back() == L':';
+                if (left && right) align[s] = 1;
+                else if (right) align[s] = 2;
+                else align[s] = 0;
+            }
+            body += L"<table><thead><tr>";
+            for (size_t c = 0; c < header.size(); c++) {
+                std::wstring a;
+                if (c < align.size()) {
+                    if (align[c] == 1) a = L" style=\"text-align:center\"";
+                    else if (align[c] == 2) a = L" style=\"text-align:right\"";
+                }
+                body += L"<th" + a + L">" + RenderInline(header[c], baseDir) + L"</th>";
+            }
+            body += L"</tr></thead><tbody>";
+            size_t r = i + 2;
+            while (r < lines.size()) {
+                std::wstring rt = Trim(lines[r]);
+                if (rt.empty() || rt.find(L'|') == std::wstring::npos) break;
+                if (isTableSeparator(lines[r])) break;
+                // ensure not other block
+                if (isSpecialStart(rt) && rt.find(L'|') == std::wstring::npos) break;
+                std::vector<std::wstring> cells = splitCells(lines[r]);
+                body += L"<tr>";
+                for (size_t c = 0; c < header.size(); c++) {
+                    std::wstring cell = (c < cells.size()) ? cells[c] : L"";
+                    std::wstring a;
+                    if (c < align.size()) {
+                        if (align[c] == 1) a = L" style=\"text-align:center\"";
+                        else if (align[c] == 2) a = L" style=\"text-align:right\"";
+                    }
+                    body += L"<td" + a + L">" + RenderInline(cell, baseDir) + L"</td>";
+                }
+                body += L"</tr>";
+                r++;
+            }
+            body += L"</tbody></table>";
+            i = r;
+            continue;
+        }
+
+        // list item
+        bool isUnordered = (trimmed.rfind(L"- ", 0) == 0 || trimmed.rfind(L"* ", 0) == 0 || trimmed.rfind(L"+ ", 0) == 0);
+        bool isOrdered = false;
+        size_t dotPos = trimmed.find(L". ");
+        if (!isUnordered && dotPos != std::wstring::npos && dotPos <= 3 && dotPos > 0) {
+            bool allDigits = true;
+            for (size_t d = 0; d < dotPos; d++) if (trimmed[d] < L'0' || trimmed[d] > L'9') { allDigits = false; break; }
+            if (allDigits) isOrdered = true;
+        }
+        if (isUnordered || isOrdered) {
+            flushQuote();
+            // close lists deeper or equal? handle below
+            // close lists with indent greater than current
+            while (!listStack.empty() && indent < listStack.back().indent) {
+                if (listStack.back().ordered) body += L"</ol>"; else body += L"</ul>";
+                listStack.pop_back();
+            }
+            // if same indent but different type, close
+            if (!listStack.empty() && indent == listStack.back().indent && listStack.back().ordered != isOrdered) {
+                if (listStack.back().ordered) body += L"</ol>"; else body += L"</ul>";
+                listStack.pop_back();
+            }
+            if (listStack.empty() || indent > listStack.back().indent) {
+                if (isOrdered) body += L"<ol>"; else body += L"<ul>";
+                listStack.push_back({indent, isOrdered});
+            }
+            // item text
+            std::wstring itemText;
+            if (isUnordered) itemText = trimmed.substr(2);
+            else itemText = trimmed.substr(dotPos + 2);
+            // task
+            bool task = false;
+            bool checked = false;
+            if (isUnordered && (itemText.rfind(L"[ ] ", 0) == 0 || itemText.rfind(L"[x] ", 0) == 0 || itemText.rfind(L"[X] ", 0) == 0)) {
+                task = true;
+                checked = (itemText.size() > 1 && (itemText[1] == L'x' || itemText[1] == L'X'));
+                itemText = itemText.substr(4);
+            }
+            if (task) {
+                if (checked) {
+                    body += L"<li class=\"task\"><span class=\"checkbox checked\"></span><span class=\"task-done\">" + RenderInline(itemText, baseDir) + L"</span></li>";
+                } else {
+                    body += L"<li class=\"task\"><span class=\"checkbox\"></span>" + RenderInline(itemText, baseDir) + L"</li>";
+                }
+            } else {
+                body += L"<li>" + RenderInline(itemText, baseDir) + L"</li>";
+            }
+            i++;
+            continue;
+        }
+
+        // paragraph collection
+        flushQuote();
+        closeAllLists();
+        std::wstring para;
+        while (i < lines.size()) {
+            std::wstring t = Trim(lines[i]);
+            if (t.empty()) break;
+            if (isSpecialStart(t)) break;
+            if (!para.empty()) para += L" ";
+            para += t;
+            i++;
+        }
+        if (!para.empty()) {
+            body += L"<p>" + RenderInline(para, baseDir) + L"</p>";
+        }
+        continue;
+    }
+
+    flushQuote();
+    closeAllLists();
+
+    // footnotes
+    if (!footnotes.empty()) {
+        body += L"<section class=\"footnotes\"><hr/><ol>";
+        for (auto& f : footnotes) {
+            body += L"<li id=\"fn-" + EscapeHtml(f.id) + L"\">" + RenderInline(f.text, baseDir) + L"</li>";
+        }
+        body += L"</ol></section>";
+    }
+
+    std::wstring html = L"<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+        L"<meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">"
+        L"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        L"<style>:root{--bg:" + ColorToCss(bg) + L";--text:" + ColorToCss(text) + L";--accent:" + ColorToCss(accent) + L";}"
+        L"body{font-family:'Segoe UI',system-ui,sans-serif;font-size:16px;line-height:1.7;max-width:820px;margin:0 auto;padding:24px 32px;color:var(--text);background:var(--bg);}"
+        L"h1,h2,h3,h4,h5,h6{font-weight:600;line-height:1.3;margin:1.6em 0 .6em;color:var(--text);}"
+        L"h1{font-size:2em;border-bottom:1px solid rgba(127,127,127,.3);padding-bottom:.3em;}"
+        L"h2{font-size:1.6em;border-bottom:1px solid rgba(127,127,127,.3);padding-bottom:.25em;}"
+        L"code{font-family:'Consolas',monospace;font-size:.88em;background:rgba(127,127,127,.15);padding:.15em .35em;border-radius:4px;}"
+        L"pre{background:rgba(127,127,127,.12);border-radius:8px;padding:14px 16px;overflow-x:auto;margin:1em 0;font-family:'Consolas',monospace;font-size:.88em;line-height:1.5;position:relative;}"
+        L".code-lang{position:absolute;top:6px;right:10px;font-size:.75em;opacity:.6;}"
+        L"blockquote{border-left:3px solid rgba(127,127,127,.5);margin:1em 0;padding:.4em 1em;opacity:.9;font-style:italic;}"
+        L"ul,ol{margin:.6em 0;padding-left:1.6em;}li{margin:.3em 0;}"
+        L".task{list-style:none;margin-left:-1.2em;}"
+        L".checkbox{display:inline-block;width:14px;height:14px;border:1px solid rgba(127,127,127,.6);border-radius:3px;margin-right:6px;vertical-align:middle;}"
+        L".checkbox.checked{background:var(--accent);border-color:var(--accent);}"
+        L".task-done{text-decoration:line-through;opacity:.6;}"
+        L"table{border-collapse:collapse;margin:1em 0;width:100%;}th,td{border:1px solid rgba(127,127,127,.3);padding:8px 12px;}th{background:rgba(127,127,127,.12);font-weight:600;}"
+        L"tr:nth-child(even) td{background:rgba(127,127,127,.05);}"
+        L"img{max-width:100%;border-radius:6px;}"
+        L".callout{border:1px solid rgba(127,127,127,.25);border-left:4px solid var(--accent);border-radius:8px;padding:10px 14px;margin:1em 0;background:rgba(127,127,127,.08);}"
+        L".callout-title{font-weight:600;margin-bottom:4px;}"
+        L".tag{display:inline-block;background:rgba(127,127,127,.18);border-radius:10px;padding:0 8px;font-size:.85em;margin:0 2px;}"
+        L".wikilink{color:var(--accent);text-decoration:none;border-bottom:1px dotted var(--accent);}"
+        L".math{font-family:'Consolas',monospace;background:rgba(127,127,127,.12);padding:0 4px;border-radius:3px;}"
+        L".math-block{display:block;font-family:'Consolas',monospace;background:rgba(127,127,127,.12);padding:10px 14px;border-radius:6px;margin:1em 0;white-space:pre-wrap;}"
+        L".props{width:100%;} .props th{width:160px;text-align:left;}"
+        L"mark{background:rgba(255,235,59,.5);padding:0 .2em;border-radius:3px;}"
+        L"del{text-decoration:line-through;opacity:.7;}"
+        L".footref{font-size:.8em;}"
+        L".source-toggle{position:fixed;top:12px;right:12px;padding:6px 12px;border-radius:6px;background:rgba(127,127,127,.25);color:var(--text);text-decoration:none;font-size:.85em;z-index:9999;}"
+        L".kw{color:var(--accent);font-weight:600;}"
+        L"</style></head><body><a class=\"source-toggle\" href=\"quicklook://source\">Source</a>" + body + L"</body></html>";
+    return html;
+}
 // A glass effect (ExplorerBlurMica, DWMBlurGlass) is applied to Explorer: what
 // is on screen differs from what Explorer paints into its own window. Without
 // one the window is opaque, and the alpha tricks used on glass would turn the
@@ -637,6 +1425,10 @@ static std::atomic<int> g_panelWidthDip{0};
 static HINSTANCE g_instance = nullptr;
 
 static void LayoutPanelContent(PanelState* state);
+static void LoadSelectedItem(PanelState* state, bool immediate);
+static void ClearHtmlPreview(PanelState* state);
+static bool StartHtmlPreview(PanelState* state, const std::wstring& url);
+static void StartTextLoad(PanelState* state, bool document);
 static void CloseState(PanelState* state);
 static void DestroyState(PanelState* state, bool removeFromMap);
 static LRESULT CALLBACK TopSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
@@ -2813,6 +3605,13 @@ struct TextLoadResult {
     // A Word / Excel / PowerPoint / OpenDocument / RTF file whose text is
     // extracted instead of read as plain text.
     bool document = false;
+    // Markdown rendered to HTML on the worker thread.
+    bool markdown = false;
+    std::wstring htmlPath;
+    COLORREF bgColor = CLR_INVALID;
+    COLORREF textColor = CLR_INVALID;
+    COLORREF accentColor = CLR_INVALID;
+    bool darkMode = false;
 };
 
 static DWORD WINAPI TextLoadThreadProc(void* parameter) {
@@ -2822,7 +3621,48 @@ static DWORD WINAPI TextLoadThreadProc(void* parameter) {
         delete result;
         return 0;
     }
-    if (result->document) {
+    if (result->markdown) {
+        std::wstring md;
+        std::wstring encoding;
+        ULONGLONG bytes = 0;
+        bool truncated = false;
+        result->isText = ReadTextContent(result->path, md, encoding, bytes,
+                                         truncated);
+        if (result->isText) {
+            result->raw = md;
+            result->encoding = encoding;
+            result->bytes = bytes;
+            result->truncated = truncated;
+            PanelState tmp = {};
+            tmp.background = result->bgColor;
+            tmp.text = result->textColor;
+            tmp.accent = result->accentColor;
+            tmp.path = result->path;
+            std::wstring html = RenderMarkdownToHtml(md, &tmp);
+            // write temp file
+            wchar_t tempPath[MAX_PATH] = {};
+            GetTempPathW(MAX_PATH, tempPath);
+            std::wstring tempFile = std::wstring(tempPath) + L"quicklook_md.html";
+            HANDLE tf = CreateFileW(tempFile.c_str(), GENERIC_WRITE, 0,
+                                    nullptr, CREATE_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (tf != INVALID_HANDLE_VALUE) {
+                std::string utf8;
+                int len = WideCharToMultiByte(CP_UTF8, 0, html.c_str(), -1,
+                                              nullptr, 0, nullptr, nullptr);
+                if (len > 0) {
+                    utf8.resize(len - 1);
+                    WideCharToMultiByte(CP_UTF8, 0, html.c_str(), -1,
+                                        utf8.data(), len, nullptr, nullptr);
+                }
+                DWORD written = 0;
+                WriteFile(tf, utf8.data(), static_cast<DWORD>(utf8.size()),
+                          &written, nullptr);
+                CloseHandle(tf);
+            }
+            result->htmlPath = tempFile;
+        }
+    } else if (result->document) {
         result->isText = ReadDocumentContent(result->path, result->raw,
                                              result->encoding, result->bytes,
                                              cancel);
@@ -2860,6 +3700,34 @@ static void StartTextLoad(PanelState* state, bool document = false) {
     result->token = state->loadToken;
     result->path = state->path;
     result->document = document;
+
+    if (!StartWorker(TextLoadThreadProc, result)) {
+        state->textLoading = false;
+        delete result;
+    }
+    SetTimer(state->panel, QL_TIMER_SPINNER, 70, nullptr);
+    InvalidateRect(state->panel, nullptr, TRUE);
+}
+
+
+static void StartMarkdownLoad(PanelState* state) {
+    if (!state || state->path.empty() || !state->panel ||
+        !IsWindow(state->panel)) {
+        return;
+    }
+
+    ClearHtmlPreview(state);
+    state->textLoading = true;
+
+    TextLoadResult* result = new TextLoadResult();
+    result->panel = state->panel;
+    result->generation = state->loadGeneration;
+    result->token = state->loadToken;
+    result->path = state->path;
+    result->markdown = true;
+    result->bgColor = state->background;
+    result->textColor = state->text;
+    result->accentColor = state->accent;
 
     if (!StartWorker(TextLoadThreadProc, result)) {
         state->textLoading = false;
@@ -2907,6 +3775,44 @@ static void ApplyTextLoadResult(PanelState* state, TextLoadResult* result) {
     Wh_Log(L"text: %s bytes=%llu lines=%u encoding=%s",
           result->path.c_str(), (unsigned long long)result->bytes,
           (unsigned)state->textLines.size(), result->encoding.c_str());
+}
+
+
+static void ApplyMarkdownLoadResult(PanelState* state, TextLoadResult* result) {
+    if (!state || !result) return;
+    if (result->generation != state->loadGeneration) return;
+    state->textLoading = false;
+
+    if (!result->isText || result->htmlPath.empty()) {
+        Wh_Log(L"markdown: load failed for %s", result->path.c_str());
+        StartTextLoad(state);
+        if (state->panel && IsWindow(state->panel)) {
+            LayoutPanelContent(state);
+            InvalidateRect(state->panel, nullptr, TRUE);
+        }
+        return;
+    }
+
+    state->textRaw = std::move(result->raw);
+    state->textEncoding = result->encoding;
+    state->textBytes = result->bytes;
+    state->markdownFile = true;
+
+    std::wstring url = L"file:///";
+    for (wchar_t c : result->htmlPath) {
+        if (c == L'\\') url += L'/';
+        else url += c;
+    }
+    state->mediaPreview = false;
+    if (!StartHtmlPreview(state, url)) {
+        Wh_Log(L"markdown: embedded browser failed, falling back to text for %s",
+              state->path.c_str());
+        StartTextLoad(state);
+    }
+    if (state->panel && IsWindow(state->panel)) {
+        LayoutPanelContent(state);
+        InvalidateRect(state->panel, nullptr, TRUE);
+    }
 }
 
 // The content needs real contrast in both modes, so it is a fixed tint of the
@@ -3415,16 +4321,30 @@ private:
     HWND panel;
 };
 
+static void DisconnectHtmlNavigationEvents(PanelState* state);
+static void ConnectHtmlNavigationEvents(PanelState* state);
+static void ClearHtmlPreview(PanelState* state);
+static bool StartHtmlPreview(PanelState* state, const std::wstring& url);
 static void ClearHtmlPreview(PanelState* state) {
     if (!state) return;
+    DisconnectHtmlNavigationEvents(state);
+    if (state->htmlBrowser) {
+        VARIANT empty = {};
+        VariantInit(&empty);
+        empty.vt = VT_EMPTY;
+        BSTR bstrUrl = SysAllocString(L"about:blank");
+        state->htmlBrowser->Navigate(bstrUrl, &empty, &empty, &empty, &empty);
+        SysFreeString(bstrUrl);
+    }
+    if (state->htmlWindow && IsWindow(state->htmlWindow)) {
+        ShowWindow(state->htmlWindow, SW_HIDE);
+        DestroyWindow(state->htmlWindow);
+    }
+    state->htmlWindow = nullptr;
     if (state->htmlBrowser) {
         state->htmlBrowser->Release();
         state->htmlBrowser = nullptr;
     }
-    if (state->htmlWindow && IsWindow(state->htmlWindow)) {
-        DestroyWindow(state->htmlWindow);
-    }
-    state->htmlWindow = nullptr;
     state->htmlPreview = false;
 }
 
@@ -4739,6 +5659,41 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
             SelectObject(dc, oldPen);
             SelectObject(dc, oldBrush);
             DeleteObject(holeBrush);
+
+            // Metadata beside the CD.
+            int metaX = cx + outerR + Scale(24, dpi);
+            int metaY = cy - outerR;
+            int metaW = body.right - metaX - Scale(8, dpi);
+            if (metaW > Scale(60, dpi)) {
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, content);
+                HFONT metaFont = CreateFontW(-Scale(16, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                HGDIOBJ omf = SelectObject(dc, metaFont);
+                std::wstring name = state->path;
+                size_t slash = name.find_last_of(L"\\/");
+                if (slash != std::wstring::npos) name = name.substr(slash + 1);
+                RECT titleRect = {metaX, metaY, body.right - Scale(8, dpi), metaY + Scale(24, dpi)};
+                DrawTextW(dc, name.c_str(), -1, &titleRect,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(dc, omf);
+                DeleteObject(metaFont);
+
+                HFONT smallFont = CreateFontW(-Scale(12, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                omf = SelectObject(dc, smallFont);
+                SetTextColor(dc, BlendColor(background, content, 60));
+                wchar_t durText[64] = {};
+                int durSec = static_cast<int>(state->mediaEngineDuration);
+                swprintf(durText, 64, L"Audio   %02d:%02d", durSec / 60, durSec % 60);
+                RECT infoRect = {metaX, metaY + Scale(28, dpi), body.right - Scale(8, dpi), metaY + Scale(48, dpi)};
+                DrawTextW(dc, durText, -1, &infoRect,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, omf);
+                DeleteObject(smallFont);
+            }
         }
 
         COLORREF accent = state->accent != CLR_INVALID ? state->accent : GetUserAccentColor();
@@ -4767,7 +5722,8 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
         int trackY = seek.top + (seek.bottom - seek.top - trackH) / 2;
         RECT track = {seek.left, trackY, seek.right, trackY + trackH};
         HBRUSH trackBrush = CreateSolidBrush(BlendColor(background, content, 18));
-        FillRect(dc, &track, trackBrush);
+        SelectObject(dc, trackBrush);
+        RoundRect(dc, track.left, track.top, track.right, track.bottom, Scale(3, dpi), Scale(3, dpi));
         DeleteObject(trackBrush);
         if (state->mediaEngineDuration > 0.0) {
             int thumbX = seek.left + static_cast<int>(
@@ -4777,7 +5733,8 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
             thumbX = std::max(static_cast<int>(seek.left), std::min(thumbX, static_cast<int>(seek.right)));
             RECT filled = {seek.left, trackY, thumbX, trackY + trackH};
             HBRUSH fillBrush = CreateSolidBrush(accent);
-            FillRect(dc, &filled, fillBrush);
+            SelectObject(dc, fillBrush);
+            RoundRect(dc, filled.left, filled.top, filled.right, filled.bottom, Scale(3, dpi), Scale(3, dpi));
             DeleteObject(fillBrush);
             int dotR = std::max(3, Scale(5, dpi));
             HBRUSH thumbBrush = CreateSolidBrush(accent);
@@ -4807,13 +5764,15 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
         int volTrackY = vol.top + (vol.bottom - vol.top - volTrackH) / 2;
         RECT volTrack = {vol.left, volTrackY, vol.right - Scale(24, dpi), volTrackY + volTrackH};
         HBRUSH volTrackBrush = CreateSolidBrush(BlendColor(background, content, 18));
-        FillRect(dc, &volTrack, volTrackBrush);
+        SelectObject(dc, volTrackBrush);
+        RoundRect(dc, volTrack.left, volTrack.top, volTrack.right, volTrack.bottom, Scale(3, dpi), Scale(3, dpi));
         DeleteObject(volTrackBrush);
         int volX = vol.left + static_cast<int>((vol.right - vol.left - Scale(24, dpi)) *
                                                state->mediaEngineVolume);
         RECT volFilled = {vol.left, volTrackY, volX, volTrackY + volTrackH};
         HBRUSH volFilledBrush = CreateSolidBrush(accent);
-        FillRect(dc, &volFilled, volFilledBrush);
+        SelectObject(dc, volFilledBrush);
+        RoundRect(dc, volFilled.left, volFilled.top, volFilled.right, volFilled.bottom, Scale(3, dpi), Scale(3, dpi));
         DeleteObject(volFilledBrush);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, BlendColor(background, content, 60));
@@ -4821,6 +5780,69 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
         RECT volLabelRect = {vol.right - Scale(24, dpi), vol.top, vol.right, vol.bottom};
         DrawTextW(dc, volLabel, -1, &volLabelRect,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        return;
+    }
+
+    if (state->mediaKind == L"Audio") {
+        // Always show a rotating CD, never a raw white thumbnail.
+        int cx = (body.left + body.right) / 2;
+        int cy = (body.top + body.bottom) / 2;
+        int outerR = std::min(body.right - body.left, body.bottom - body.top) / 3;
+        if (outerR < Scale(40, dpi)) outerR = Scale(40, dpi);
+        int innerR = outerR * 3 / 10;
+        int holeR = std::max(2, outerR / 12);
+        HBRUSH discBrush = CreateSolidBrush(RGB(32, 32, 36));
+        HGDIOBJ ob = SelectObject(dc, discBrush);
+        HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+        Ellipse(dc, cx - outerR, cy - outerR, cx + outerR, cy + outerR);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(discBrush);
+        // grooves
+        HPEN groovePen = CreatePen(PS_SOLID, 1, RGB(60, 60, 64));
+        op = SelectObject(dc, groovePen);
+        for (int r = outerR - Scale(4, dpi); r > innerR + Scale(2, dpi); r -= Scale(3, dpi)) {
+            Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+        }
+        SelectObject(dc, op);
+        DeleteObject(groovePen);
+        // thumbnail in center
+        int labelR = innerR + Scale(4, dpi);
+        if (state->mediaBitmap) {
+            HDC mem = CreateCompatibleDC(dc);
+            HGDIOBJ prev = SelectObject(mem, state->mediaBitmap);
+            int saved = SaveDC(dc);
+            HRGN rgn = CreateEllipticRgn(cx - labelR, cy - labelR, cx + labelR, cy + labelR);
+            SelectClipRgn(dc, rgn);
+            BITMAP bi = {};
+            GetObjectW(state->mediaBitmap, sizeof(bi), &bi);
+            if (bi.bmWidth > 0 && bi.bmHeight > 0) {
+                SetStretchBltMode(dc, HALFTONE);
+                StretchBlt(dc, cx - labelR, cy - labelR, labelR * 2, labelR * 2,
+                           mem, 0, 0, bi.bmWidth, bi.bmHeight, SRCCOPY);
+            }
+            SelectClipRgn(dc, nullptr);
+            DeleteObject(rgn);
+            RestoreDC(dc, saved);
+            SelectObject(mem, prev);
+            DeleteDC(mem);
+        } else {
+            HBRUSH lb = CreateSolidBrush(GetUserAccentColor() == CLR_INVALID ? RGB(100,100,110) : GetUserAccentColor());
+            ob = SelectObject(dc, lb);
+            op = SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, cx - innerR, cy - innerR, cx + innerR, cy + innerR);
+            SelectObject(dc, op);
+            SelectObject(dc, ob);
+            DeleteObject(lb);
+        }
+        // center hole
+        HBRUSH hb = CreateSolidBrush(RGB(10, 10, 12));
+        ob = SelectObject(dc, hb);
+        op = SelectObject(dc, GetStockObject(NULL_PEN));
+        Ellipse(dc, cx - holeR, cy - holeR, cx + holeR, cy + holeR);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(hb);
         return;
     }
 
@@ -5334,6 +6356,10 @@ static void ResetPreviewState(PanelState* state) {
     state->resultsPending.clear();
     state->resultsPendingPos = 0;
     state->archivePreview = false;
+    state->markdownFile = false;
+    state->markdownSource = false;
+    state->mdToggleRect = {};
+    state->mdToggleHover = -1;
     state->textLoading = false;
     state->folderPreview = false;
     state->folderPath.clear();
@@ -5462,14 +6488,10 @@ static bool StartHtmlPreview(PanelState* state, const std::wstring& url) {
     }
     state->htmlBrowser = browser;
     state->htmlWindow = (HWND)hwnd;
+    ConnectHtmlNavigationEvents(state);
     SetParent(state->htmlWindow, state->panel);
-    UINT dpi = GetDpiForWindowSafe(state->panel);
     RECT rect = {};
     GetClientRect(state->panel, &rect);
-    rect.left += Scale(16, dpi);
-    rect.right -= Scale(16, dpi);
-    rect.top = Scale(46, dpi) + Scale(12, dpi);
-    rect.bottom -= Scale(42, dpi);
     SetWindowPos(state->htmlWindow, nullptr, rect.left, rect.top,
                  rect.right - rect.left, rect.bottom - rect.top,
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -5642,259 +6664,9 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                 state->mediaPreview = false;
                 StartHtmlPreview(state, url);
             } else if (ext == L"md" || ext == L"markdown") {
-                // Read the file and convert Markdown to HTML in a temp file.
-                HANDLE file = CreateFileW(state->path.c_str(), GENERIC_READ,
-                                          FILE_SHARE_READ, nullptr,
-                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                                          nullptr);
-                std::wstring md;
-                if (file != INVALID_HANDLE_VALUE) {
-                    LARGE_INTEGER sz = {};
-                    GetFileSizeEx(file, &sz);
-                    std::vector<char> buf(static_cast<size_t>(sz.QuadPart) + 1, 0);
-                    DWORD read = 0;
-                    ReadFile(file, buf.data(), static_cast<DWORD>(sz.QuadPart),
-                             &read, nullptr);
-                    CloseHandle(file);
-                    buf[read] = 0;
-                    // Convert UTF-8 to wide.
-                    int wlen = MultiByteToWideChar(CP_UTF8, 0, buf.data(), -1,
-                                                   nullptr, 0);
-                    if (wlen > 0) {
-                        md.resize(wlen - 1);
-                        MultiByteToWideChar(CP_UTF8, 0, buf.data(), -1,
-                                            md.data(), wlen);
-                    }
-                }
-                // Markdown -> HTML with an Obsidian-inspired stylesheet.
-                std::wstring html = L"<!DOCTYPE html><html><head><meta charset='utf-8'>"
-                    L"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                    L"<style>"
-                    L":root{color-scheme:light dark;}"
-                    L"body{font-family:'Segoe UI',system-ui,-apple-system,sans-serif;font-size:16px;line-height:1.7;"
-                    L"max-width:820px;margin:0 auto;padding:24px 32px;color:#1e1e1e;background:#ffffff;}"
-                    L"@media(prefers-color-scheme:dark){body{color:#dcddde;background:#1e1e1e;}}"
-                    L"h1,h2,h3,h4,h5,h6{font-weight:600;line-height:1.3;margin:1.6em 0 .6em;color:#1e1e1e;}"
-                    L"@media(prefers-color-scheme:dark){h1,h2,h3,h4,h5,h6{color:#e8e8e8;}}"
-                    L"h1{font-size:2em;border-bottom:1px solid #e0e0e0;padding-bottom:.3em;}"
-                    L"h2{font-size:1.6em;border-bottom:1px solid #e0e0e0;padding-bottom:.25em;}"
-                    L"h3{font-size:1.3em;}h4{font-size:1.15em;}h5{font-size:1.05em;}h6{font-size:1em;color:#666;}"
-                    L"p{margin:.8em 0;}"
-                    L"a{color:#4a9eff;text-decoration:none;}a:hover{text-decoration:underline;}"
-                    L"code{font-family:'Cascadia Code','Consolas',monospace;font-size:.88em;"
-                    L"background:rgba(127,127,127,.15);padding:.15em .35em;border-radius:4px;}"
-                    L"pre{background:#f4f4f4;border-radius:8px;padding:14px 16px;overflow-x:auto;margin:1em 0;"
-                    L"font-family:'Cascadia Code','Consolas',monospace;font-size:.88em;line-height:1.5;}"
-                    L"@media(prefers-color-scheme:dark){pre{background:#2a2a2a;}}"
-                    L"pre code{background:none;padding:0;}"
-                    L"blockquote{border-left:3px solid #888;margin:1em 0;padding:.4em 1em;color:#555;font-style:italic;}"
-                    L"@media(prefers-color-scheme:dark){blockquote{color:#aaa;border-color:#555;}}"
-                    L"ul,ol{margin:.6em 0;padding-left:1.6em;}li{margin:.3em 0;}"
-                    L"hr{border:none;border-top:1px solid #ddd;margin:1.5em 0;}"
-                    L"@media(prefers-color-scheme:dark){hr{border-color:#333;}}"
-                    L"table{border-collapse:collapse;margin:1em 0;width:100%;}"
-                    L"th,td{border:1px solid #ddd;padding:8px 12px;}th{background:#f0f0f0;font-weight:600;}"
-                    L"@media(prefers-color-scheme:dark){th,td{border-color:#333;}th{background:#2a2a2a;}}"
-                    L"img{max-width:100%;border-radius:6px;}"
-                    L".task{list-style:none;margin-left:-1.2em;}"
-                    L"</style></head><body>";
-
-                // Helper: escape HTML special chars.
-                auto esc = [](const std::wstring& s) {
-                    std::wstring out;
-                    for (wchar_t c : s) {
-                        if (c == L'<') out += L"&lt;";
-                        else if (c == L'>') out += L"&gt;";
-                        else if (c == L'&') out += L"&amp;";
-                        else out += c;
-                    }
-                    return out;
-                };
-                // Inline formatting: bold, italic, code, links.
-                auto inlineFmt = [&](const std::wstring& s) {
-                    std::wstring out = esc(s);
-                    // inline code
-                    size_t pos = 0;
-                    // Simple replacements for **bold**, *italic*, `code`, [text](url)
-                    // We'll do a lightweight scan.
-                    std::wstring res;
-                    size_t i = 0;
-                    while (i < out.size()) {
-                        if (i + 1 < out.size() && out[i] == L'*' && out[i+1] == L'*') {
-                            size_t j = out.find(L"**", i + 2);
-                            if (j != std::wstring::npos) {
-                                res += L"<strong>" + out.substr(i + 2, j - i - 2) + L"</strong>";
-                                i = j + 2;
-                                continue;
-                            }
-                        }
-                        if (out[i] == L'`') {
-                            size_t j = out.find(L'`', i + 1);
-                            if (j != std::wstring::npos) {
-                                res += L"<code>" + out.substr(i + 1, j - i - 1) + L"</code>";
-                                i = j + 1;
-                                continue;
-                            }
-                        }
-                        if (out[i] == L'*') {
-                            size_t j = out.find(L'*', i + 1);
-                            if (j != std::wstring::npos && j > i + 1) {
-                                res += L"<em>" + out.substr(i + 1, j - i - 1) + L"</em>";
-                                i = j + 1;
-                                continue;
-                            }
-                        }
-                        res += out[i];
-                        i++;
-                    }
-                    return res;
-                };
-
-                // Block-level parse.
-                std::vector<std::wstring> lines;
-                std::wstring cur;
-                for (wchar_t c : md) {
-                    if (c == L'\n') { lines.push_back(cur); cur.clear(); }
-                    else if (c != L'\r') cur += c;
-                }
-                if (!cur.empty() || !lines.empty()) lines.push_back(cur);
-
-                bool inCode = false;
-                bool inList = false;
-                bool inQuote = false;
-                for (size_t li = 0; li < lines.size(); li++) {
-                    const std::wstring& ln = lines[li];
-                    std::wstring trimmed = ln;
-                    // trim leading spaces
-                    size_t start = trimmed.find_first_not_of(L" \t");
-                    if (start == std::wstring::npos) trimmed.clear();
-                    else trimmed = trimmed.substr(start);
-
-                    // Fenced code block
-                    if (trimmed.rfind(L"```", 0) == 0) {
-                        if (!inCode) {
-                            inCode = true;
-                            html += L"<pre><code>";
-                        } else {
-                            inCode = false;
-                            html += L"</code></pre>";
-                        }
-                        continue;
-                    }
-                    if (inCode) {
-                        html += esc(ln) + L"\n";
-                        continue;
-                    }
-
-                    // Empty line: close open blocks
-                    if (trimmed.empty()) {
-                        if (inList) { html += L"</ul>"; inList = false; }
-                        if (inQuote) { html += L"</blockquote>"; inQuote = false; }
-                        continue;
-                    }
-
-                    // Horizontal rule
-                    if (trimmed == L"---" || trimmed == L"***" || trimmed == L"___") {
-                        if (inList) { html += L"</ul>"; inList = false; }
-                        html += L"<hr/>";
-                        continue;
-                    }
-
-                    // Headings
-                    if (trimmed.rfind(L"#", 0) == 0) {
-                        size_t hashes = 0;
-                        while (hashes < trimmed.size() && trimmed[hashes] == L'#') hashes++;
-                        if (hashes <= 6 && (hashes == trimmed.size() || trimmed[hashes] == L' ')) {
-                            if (inList) { html += L"</ul>"; inList = false; }
-                            if (inQuote) { html += L"</blockquote>"; inQuote = false; }
-                            std::wstring text = (hashes < trimmed.size()) ? trimmed.substr(hashes + (trimmed[hashes]==L' '?1:0)) : L"";
-                            html += L"<h" + std::to_wstring(hashes) + L">" + inlineFmt(text) + L"</h" + std::to_wstring(hashes) + L">";
-                            continue;
-                        }
-                    }
-
-                    // Blockquote
-                    if (trimmed.rfind(L"> ", 0) == 0 || trimmed == L">") {
-                        std::wstring text = (trimmed.size() > 2) ? trimmed.substr(2) : L"";
-                        if (!inQuote) { if (inList){html+=L"</ul>";inList=false;} html += L"<blockquote>"; inQuote = true; }
-                        html += L"<p>" + inlineFmt(text) + L"</p>";
-                        continue;
-                    } else if (inQuote) {
-                        html += L"</blockquote>"; inQuote = false;
-                    }
-
-                    // Unordered list
-                    if (trimmed.rfind(L"- ", 0) == 0 || trimmed.rfind(L"* ", 0) == 0 || trimmed.rfind(L"+ ", 0) == 0) {
-                        std::wstring text = trimmed.substr(2);
-                        bool task = false;
-                        if (text.rfind(L"[ ] ", 0) == 0 || text.rfind(L"[x] ", 0) == 0 || text.rfind(L"[X] ", 0) == 0) {
-                            task = true;
-                            bool checked = (text[1] == L'x' || text[1] == L'X');
-                            text = text.substr(4);
-                            if (!inList) { html += L"<ul>"; inList = true; }
-                            html += L"<li class='task'>" + std::wstring(checked?L"\u2611 ":L"\u2610 ") + inlineFmt(text) + L"</li>";
-                        } else {
-                            if (!inList) { html += L"<ul>"; inList = true; }
-                            html += L"<li>" + inlineFmt(text) + L"</li>";
-                        }
-                        continue;
-                    }
-
-                    // Ordered list
-                    if (trimmed.size() > 2 && trimmed[0] >= L'0' && trimmed[0] <= L'9') {
-                        size_t dot = trimmed.find(L". ");
-                        if (dot != std::wstring::npos && dot <= 3) {
-                            std::wstring text = trimmed.substr(dot + 2);
-                            if (!inList) { html += L"<ol>"; inList = true; }
-                            html += L"<li>" + inlineFmt(text) + L"</li>";
-                            continue;
-                        }
-                    }
-
-                    // Close list if a non-list line appears
-                    if (inList) { html += L"</ul>"; inList = false; }
-
-                    // Paragraph
-                    html += L"<p>" + inlineFmt(trimmed) + L"</p>";
-                }
-                if (inCode) html += L"</code></pre>";
-                if (inList) html += L"</ul>";
-                if (inQuote) html += L"</blockquote>";
-
-                html += L"</body></html>";
-                // Write temp file.
-                wchar_t tempPath[MAX_PATH] = {};
-                GetTempPathW(MAX_PATH, tempPath);
-                std::wstring tempFile = std::wstring(tempPath) + L"quicklook_md.html";
-                HANDLE tf = CreateFileW(tempFile.c_str(), GENERIC_WRITE, 0,
-                                        nullptr, CREATE_ALWAYS,
-                                        FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (tf != INVALID_HANDLE_VALUE) {
-                    std::string utf8;
-                    int len = WideCharToMultiByte(CP_UTF8, 0, html.c_str(),
-                                                  -1, nullptr, 0, nullptr,
-                                                  nullptr);
-                    if (len > 0) {
-                        utf8.resize(len - 1);
-                        WideCharToMultiByte(CP_UTF8, 0, html.c_str(), -1,
-                                            utf8.data(), len, nullptr, nullptr);
-                    }
-                    DWORD written = 0;
-                    WriteFile(tf, utf8.data(), static_cast<DWORD>(utf8.size()),
-                              &written, nullptr);
-                    CloseHandle(tf);
-                }
-                std::wstring url = L"file:///";
-                for (wchar_t c : tempFile) {
-                    if (c == L'\\') url += L'/';
-                    else url += c;
-                }
+                state->markdownFile = true;
                 state->mediaPreview = false;
-                if (!StartHtmlPreview(state, url)) {
-                    Wh_Log(L"markdown: embedded browser failed, falling back to text for %s",
-                          state->path.c_str());
-                    StartTextLoad(state);
-                }
+                StartMarkdownLoad(state);
             } else {
                 StartTextLoad(state);
             }
@@ -8222,8 +8994,8 @@ static void LayoutPanelContent(PanelState* state) {
     UINT dpi = GetDpiForWindowSafe(state->panel);
 
     int margin = Scale(12, dpi);
-    int headerHeight = Scale(46, dpi);
-    int footerHeight = Scale(40, dpi);
+    int headerHeight = state->folderPreview ? Scale(46, dpi) : 0;
+    int footerHeight = (state->folderPreview || state->textPreview) ? Scale(40, dpi) : 0;
     state->rowHeight = Scale(24, dpi);
     state->headerRowHeight = Scale(22, dpi);
     state->iconItemWidth = Scale(112, dpi);
@@ -8254,7 +9026,24 @@ static void LayoutPanelContent(PanelState* state) {
     for (RECT& rect : state->textToolbar) {
         rect = {};
     }
-    if (state->textPreview) {
+    state->mdToggleRect = {};
+    if (state->markdownFile) {
+        int buttonWidth = Scale(74, dpi);
+        int buttonHeight = Scale(26, dpi);
+        int right = state->closeRect.left - Scale(6, dpi);
+        state->mdToggleRect = {right - buttonWidth, Scale(9, dpi), right,
+                               Scale(9, dpi) + buttonHeight};
+        right = state->mdToggleRect.left - Scale(6, dpi);
+        if (state->textPreview) {
+            int buttonSize = Scale(26, dpi);
+            int buttonGap = Scale(4, dpi);
+            for (int i = 3; i >= 0; i--) {
+                state->textToolbar[i] = {right - buttonSize, Scale(9, dpi), right,
+                                         Scale(9, dpi) + buttonSize};
+                right -= buttonSize + buttonGap;
+            }
+        }
+    } else if (state->textPreview) {
         int buttonSize = Scale(26, dpi);
         int buttonGap = Scale(4, dpi);
         int right = state->closeRect.left - Scale(6, dpi);
@@ -8323,10 +9112,7 @@ static void LayoutPanelContent(PanelState* state) {
         RECT client = {};
         GetClientRect(state->panel, &client);
         RECT body = client;
-        body.left += Scale(16, dpi);
-        body.right -= Scale(16, dpi);
-        body.top = Scale(46, dpi) + Scale(12, dpi);
-        body.bottom = client.bottom - Scale(42, dpi);
+        // Preview takes the full client area: no header, no borders, no margins.
         SetWindowPos(state->htmlWindow, nullptr, body.left, body.top,
                      body.right - body.left, body.bottom - body.top,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -8967,17 +9753,19 @@ static void DrawPanel(HDC dc, const RECT& client, PanelState* state) {
     DeleteObject(backgroundBrush);
 
     RECT header = client;
-    header.bottom = client.top + Scale(46, dpi);
-    HBRUSH headerBrush = CreateSolidBrush(background);
-    FillRect(dc, &header, headerBrush);
-    DeleteObject(headerBrush);
+    header.bottom = client.top + (state && state->folderPreview ? Scale(46, dpi) : 0);
+    if (state && state->folderPreview) {
+        HBRUSH headerBrush = CreateSolidBrush(background);
+        FillRect(dc, &header, headerBrush);
+        DeleteObject(headerBrush);
 
-    RECT separator = header;
-    separator.top = separator.bottom - 1;
-    HBRUSH separatorBrush =
-        CreateSolidBrush(BlendColor(background, text, 18));
-    FillRect(dc, &separator, separatorBrush);
-    DeleteObject(separatorBrush);
+        RECT separator = header;
+        separator.top = separator.bottom - 1;
+        HBRUSH separatorBrush =
+            CreateSolidBrush(BlendColor(background, text, 18));
+        FillRect(dc, &separator, separatorBrush);
+        DeleteObject(separatorBrush);
+    }
 
     SetBkMode(dc, TRANSPARENT);
 
@@ -8998,18 +9786,37 @@ static void DrawPanel(HDC dc, const RECT& client, PanelState* state) {
     HGDIOBJ previousFont = SelectObject(dc, titleFont);
     if (state && state->folderPreview) {
         DrawViewDropdown(dc, state, dpi);
-    } else {
-        RECT titleRect = header;
-        titleRect.left += Scale(16, dpi);
-        titleRect.right -= Scale(16, dpi);
-        DrawTextW(dc, L"Windows-Quick-Look", -1, &titleRect,
-                  DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     }
     if (state && state->textPreview) {
         COLORREF accent = state->accent != CLR_INVALID
                               ? state->accent
                               : BlendColor(background, text, 75);
         DrawTextToolbar(dc, state, dpi, background, text, accent);
+    }
+    if (state && state->markdownFile && state->mdToggleRect.right > state->mdToggleRect.left) {
+        COLORREF accent = state->accent != CLR_INVALID ? state->accent : BlendColor(background, text, 75);
+        RECT r = state->mdToggleRect;
+        bool hover = state->mdToggleHover >= 0;
+        HBRUSH fill = CreateSolidBrush(hover ? BlendColor(background, accent, 18)
+                                            : BlendColor(background, text, 10));
+        HPEN border = CreatePen(PS_SOLID, 1, BlendColor(background, text, 24));
+        HGDIOBJ ob = SelectObject(dc, fill);
+        HGDIOBJ op = SelectObject(dc, border);
+        RoundRect(dc, r.left, r.top, r.right, r.bottom, Scale(6, dpi), Scale(6, dpi));
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(fill);
+        DeleteObject(border);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, hover ? accent : text);
+        HFONT f = CreateFontW(-Scale(12, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        HGDIOBJ of = SelectObject(dc, f);
+        const wchar_t* label = state->htmlPreview ? L"Source" : L"Preview";
+        DrawTextW(dc, label, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, of);
+        DeleteObject(f);
     }
     if (state) {
         DrawCloseButton(dc, state, dpi, background, text);
@@ -9032,7 +9839,10 @@ static void DrawPanel(HDC dc, const RECT& client, PanelState* state) {
     } else {
         nameRect.right -= Scale(16, dpi);
     }
-    if (state && state->textPreview &&
+    if (state && state->markdownFile &&
+        state->mdToggleRect.right > state->mdToggleRect.left) {
+        nameRect.right = state->mdToggleRect.left - Scale(8, dpi);
+    } else if (state && state->textPreview &&
         state->textToolbar[0].right > state->textToolbar[0].left) {
         nameRect.right = state->textToolbar[0].left - Scale(8, dpi);
     }
@@ -9420,6 +10230,7 @@ static void CloseState(PanelState* state) {
     state->probeStarted = false;
     state->textLoading = false;
     ClearMediaPreview(state);
+    ClearHtmlPreview(state);
     ReleaseBackBuffer(state);
     CloseViewMenu(state);
     if (state->view && IsWindow(state->view)) {
@@ -9592,6 +10403,161 @@ static void DisconnectNavigationEvents(PanelState* state) {
     if (state->navEvents) {
         state->navEvents->Release();
         state->navEvents = nullptr;
+    }
+}
+
+class HtmlNavigationEvents final : public IDispatch {
+   public:
+    explicit HtmlNavigationEvents(PanelState* state) : state_(state) {}
+    void Detach() { state_ = nullptr; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDispatch ||
+            riid == kDiidWebBrowserEvents2) {
+            *ppvObject = static_cast<IDispatch*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&ref_));
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG value = InterlockedDecrement(&ref_);
+        if (!value) delete this;
+        return static_cast<ULONG>(value);
+    }
+    HRESULT STDMETHODCALLTYPE GetTypeInfoCount(UINT* count) override {
+        if (count) *count = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetTypeInfo(UINT, LCID, ITypeInfo**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetIDsOfNames(REFIID, LPOLESTR*, UINT, LCID, DISPID*) override { return E_NOTIMPL; }
+
+    HRESULT STDMETHODCALLTYPE Invoke(DISPID dispIdMember, REFIID, LCID, WORD,
+                                     DISPPARAMS* pDispParams, VARIANT*, EXCEPINFO*,
+                                     UINT*) override {
+        if (dispIdMember != kDispBeforeNavigate2 || !state_ || !state_->open ||
+            !pDispParams || pDispParams->cArgs < 7) {
+            return S_OK;
+        }
+        VARIANT* pUrl = &pDispParams->rgvarg[5];
+        VARIANT_BOOL* pCancel = pDispParams->rgvarg[0].pboolVal;
+        std::wstring url;
+        if (pUrl && pUrl->vt == VT_BSTR && pUrl->bstrVal) url = pUrl->bstrVal;
+
+        if (url.rfind(L"quicklook://source", 0) == 0) {
+            if (pCancel) *pCancel = VARIANT_TRUE;
+            if (state_ && state_->open) {
+                ClearHtmlPreview(state_);
+                StartTextLoad(state_);
+            }
+            return S_OK;
+        }
+
+        if (url.rfind(L"obsidian://", 0) == 0) {
+            // parse file= param
+            std::wstring file;
+            size_t qpos = url.find(L'?');
+            std::wstring query = (qpos != std::wstring::npos) ? url.substr(qpos + 1) : L"";
+            size_t fpos = query.find(L"file=");
+            if (fpos != std::wstring::npos) {
+                file = query.substr(fpos + 5);
+                size_t amp = file.find(L'&');
+                if (amp != std::wstring::npos) file = file.substr(0, amp);
+            }
+            // url-decode
+            std::wstring decoded;
+            for (size_t k = 0; k < file.size(); k++) {
+                if (file[k] == L'%' && k + 2 < file.size()) {
+                    // simple
+                    wchar_t hex[3] = {file[k+1], file[k+2], 0};
+                    wchar_t* endptr = nullptr;
+                    long val = wcstol(hex, &endptr, 16);
+                    if (endptr == hex + 2) { decoded += (wchar_t)val; k += 2; continue; }
+                }
+                if (file[k] == L'+') decoded += L' ';
+                else decoded += file[k];
+            }
+            if (decoded.empty()) decoded = file;
+
+            // resolve relative to markdown file dir
+            std::wstring baseDir;
+            size_t slash = state_->path.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) baseDir = state_->path.substr(0, slash);
+            std::wstring candidate = baseDir;
+            if (!candidate.empty() && candidate.back() != L'\\' && candidate.back() != L'/') candidate += L'\\';
+            candidate += decoded;
+
+            auto exists = [](const std::wstring& p) {
+                DWORD attr = GetFileAttributesW(p.c_str());
+                return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+            };
+            if (!exists(candidate)) {
+                if (decoded.find(L'.') == std::wstring::npos) {
+                    std::wstring c2 = candidate + L".md";
+                    if (exists(c2)) candidate = c2;
+                    else {
+                        c2 = candidate + L".markdown";
+                        if (exists(c2)) candidate = c2;
+                    }
+                }
+            }
+            if (exists(candidate)) {
+                state_->path = candidate;
+                LoadSelectedItem(state_, true);
+            }
+            if (pCancel) *pCancel = VARIANT_TRUE;
+            return S_OK;
+        }
+        // allow other navigations
+        return S_OK;
+    }
+
+   private:
+    LONG ref_ = 1;
+    PanelState* state_ = nullptr;
+};
+
+static void ConnectHtmlNavigationEvents(PanelState* state) {
+    if (!state || !state->htmlBrowser || state->htmlNavPoint) return;
+    IConnectionPointContainer* container = nullptr;
+    if (FAILED(state->htmlBrowser->QueryInterface(
+            IID_IConnectionPointContainer, (void**)&container)) || !container) {
+        return;
+    }
+    IConnectionPoint* point = nullptr;
+    HRESULT hr = container->FindConnectionPoint(kDiidWebBrowserEvents2, &point);
+    container->Release();
+    if (FAILED(hr) || !point) return;
+    HtmlNavigationEvents* sink = new HtmlNavigationEvents(state);
+    DWORD cookie = 0;
+    hr = point->Advise(static_cast<IDispatch*>(sink), &cookie);
+    if (FAILED(hr)) {
+        sink->Release();
+        point->Release();
+        return;
+    }
+    state->htmlNavPoint = point;
+    state->htmlNavCookie = cookie;
+    state->htmlNavEvents = sink;
+}
+
+static void DisconnectHtmlNavigationEvents(PanelState* state) {
+    if (!state) return;
+    if (state->htmlNavEvents) state->htmlNavEvents->Detach();
+    if (state->htmlNavPoint) {
+        if (state->htmlNavCookie) state->htmlNavPoint->Unadvise(state->htmlNavCookie);
+        state->htmlNavPoint->Release();
+        state->htmlNavPoint = nullptr;
+    }
+    state->htmlNavCookie = 0;
+    if (state->htmlNavEvents) {
+        state->htmlNavEvents->Release();
+        state->htmlNavEvents = nullptr;
     }
 }
 
@@ -10438,6 +11404,20 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                 return 0;
             }
 
+            if (state && state->markdownFile && state->mdToggleRect.right > state->mdToggleRect.left &&
+                PtInRect(&state->mdToggleRect, point)) {
+                if (state->htmlPreview) {
+                    ClearHtmlPreview(state);
+                    StartTextLoad(state);
+                } else {
+                    ClearTextPreview(state);
+                    StartMarkdownLoad(state);
+                }
+                LayoutPanelContent(state);
+                InvalidateRect(hwnd, nullptr, TRUE);
+                return 0;
+            }
+
             if (state->textPreview) {
                 for (int i = 0; i < 4; i++) {
                     if (state->textToolbar[i].right >
@@ -10575,6 +11555,7 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                 bool overButton =
                     (state->closeRect.right > state->closeRect.left &&
                      PtInRect(&state->closeRect, cursor)) ||
+                    (state->markdownFile && state->mdToggleHover >= 0) ||
                     (state->textPreview &&
                      state->textToolbarHover >= 0);
                 if (overButton) {
@@ -10609,6 +11590,14 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                 bool hover = PtInRect(&state->closeRect, closePoint) != FALSE;
                 if (hover != state->closeHover) {
                     state->closeHover = hover;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            if (state && state->markdownFile && state->mdToggleRect.right > state->mdToggleRect.left) {
+                POINT hp = {x, y};
+                int h = PtInRect(&state->mdToggleRect, hp) ? 0 : -1;
+                if (h != state->mdToggleHover) {
+                    state->mdToggleHover = h;
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
             }
@@ -10666,6 +11655,10 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
             return 0;
         }
         case WM_MOUSELEAVE:
+            if (state && state->mdToggleHover != -1) {
+                state->mdToggleHover = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             if (state && state->textToolbarHover != -1) {
                 state->textToolbarHover = -1;
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -10778,7 +11771,11 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
         case QL_WM_TEXT_LOADED: {
             TextLoadResult* result = reinterpret_cast<TextLoadResult*>(lParam);
             if (state) {
-                ApplyTextLoadResult(state, result);
+                if (result && result->markdown) {
+                    ApplyMarkdownLoadResult(state, result);
+                } else {
+                    ApplyTextLoadResult(state, result);
+                }
             }
             delete result;
             return 0;
@@ -11012,6 +12009,7 @@ static void DestroyState(PanelState* state, bool removeFromMap) {
         state->filterBrush = nullptr;
     }
     ClearMediaPreview(state);
+    ClearHtmlPreview(state);
     if (state->fontPreview && !state->fontResourcePath.empty()) {
         RemoveFontResourceExW(state->fontResourcePath.c_str(), FR_PRIVATE, nullptr);
     }
