@@ -5303,6 +5303,7 @@ static bool StartMediaEnginePreview(PanelState* state) {
         return false;
     }
     state->mediaEngine = engine;
+    Wh_Log(L"media: engine=%p path=%s", (void*)engine, state->path.c_str());
     BSTR url = SysAllocString(state->path.c_str());
     if (url) {
         engine->SetSource(url);
@@ -10507,6 +10508,11 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                 switch (event) {
                     case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
                         state->mediaEngineDuration = state->mediaEngine->GetDuration();
+                        if (!state->mediaEnginePlaying) {
+                            state->mediaEngine->Play();
+                            state->mediaEnginePlaying = true;
+                            SetTimer(state->panel, QL_TIMER_MEDIA, 250, nullptr);
+                        }
                         break;
                     case MF_MEDIA_ENGINE_EVENT_PLAY:
                     case MF_MEDIA_ENGINE_EVENT_PLAYING:
