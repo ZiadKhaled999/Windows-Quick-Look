@@ -5271,6 +5271,7 @@ static DWORD WINAPI PdfPreviewLoadThreadProc(void* parameter) {
     }
     return 0;
 }
+struct ImageLoadResult {
     HWND panel = nullptr;
     unsigned generation = 0;
     std::shared_ptr<std::atomic<unsigned>> token;
