@@ -46,7 +46,6 @@ jobs:
         run: |
           dotnet build ${{ env.PROJECT_PATH }} `
             -c ${{ matrix.configuration }} `
-            -r win-x64 `
             --no-restore `
             -p:Platform=x64 `
             -p:WindowsAppSDKSelfContained=true `
