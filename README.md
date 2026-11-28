@@ -132,13 +132,16 @@ child of the window instead of a window that follows it.
 | Selection | Preview |
 | --- | --- |
 | Folder | Explorer's native list, with a view dropdown, a name filter and file/folder counts |
-| Text, code, config, logs | Text with wrap, line numbers, whitespace dots, alternating rows and in-file search |
-| Word, Excel, PowerPoint, RTF, OpenDocument | The document text, read directly without Office |
+| Text, code, config, logs, CSV, HTML | Text with wrap, line numbers, whitespace dots, alternating rows and in-file search; HTML is rendered |
+| Markdown | Rendered as HTML in an embedded browser |
+| Word, Excel, PowerPoint, RTF, OpenDocument | Rich preview handler when available, otherwise the document text |
 | Old `.doc`, `.xls`, `.ppt` | The Windows preview handler when one is installed, otherwise the properties view |
-| Images (`png`, `jpg`, `gif`, `bmp`, `tif`, `ico`, `webp`…) | The decoded image, fitted to the panel |
-| Video and audio | A frame or the album art, as Windows produces it |
+| Images (`png`, `jpg`, `gif`, `bmp`, `tif`, `ico`, `webp`, `svg`…) | The decoded image, fitted to the panel |
+| Video and audio | A registered preview handler when one is available, otherwise a frame or the album art |
 | PDF | The Windows PDF preview handler, hosted in the panel |
 | Archives (`.zip`, and formats with a shell namespace) | The archive contents in the native list |
+| Fonts (`.ttf`, `.otf`, `.woff`, `.woff2`) | A pangram waterfall at multiple sizes |
+| E-books (`.epub`) | The book text |
 | Anything else | The real file icon with type, size, modified date and path |
 
 ## How it behaves

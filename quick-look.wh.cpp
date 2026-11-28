@@ -2,7 +2,7 @@
 // @id              quick-look
 // @name            Quick Look
 // @description     Preview the file or folder selected in File Explorer with Space, in a panel docked inside the window.
-// @version         1.1.0
+// @version         2.0.0
 // @author          David Ravelo
 // @github          https://github.com/DavidRaveloU
 // @include         explorer.exe
@@ -204,10 +204,12 @@ Copyright (c) 2026-present David Ravelo.
 #include <uxtheme.h>
 #include <dwmapi.h>
 #include <wincodec.h>
+#include <dwrite.h>
 #include <shlwapi.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <mfmediaengine.h>
 
 #include <winrt/Windows.UI.ViewManagement.h>
 
@@ -318,6 +320,7 @@ static const UINT_PTR QL_TIMER_PROBE = 10;
 static const UINT_PTR QL_TIMER_SPINNER = 11;
 // Feeds filtered items to the results view in small batches.
 static const UINT_PTR QL_TIMER_RESULTS = 12;
+static const UINT_PTR QL_TIMER_MEDIA = 13;
 static const int kFilterEditId = 1001;
 // Posted to the panel when a click or a blocked navigation asks to open an item,
 // so the shell dialog is not created inside a browser callback.
@@ -328,6 +331,7 @@ static const UINT QL_WM_TEXT_LOADED = WM_APP + 21;
 static const UINT QL_WM_IMAGE_LOADED = WM_APP + 22;
 // A worker thread finished probing the selected item.
 static const UINT QL_WM_PROBE_DONE = WM_APP + 23;
+static const UINT QL_WM_MEDIA_EVENT = WM_APP + 24;
 // Messages sent to Explorer's own top-level windows. They are registered at
 // init (RegisterWindowMessageW), so their numbers can never collide with a
 // message Explorer, another mod or a future Windows build already uses.
@@ -452,6 +456,29 @@ struct PanelState {
     // Image, video frame, PDF page or audio art.
     bool mediaPreview = false;
     HBITMAP mediaBitmap = nullptr;
+    // Media Foundation playback (audio/video) with transport controls.
+    bool mediaEngineActive = false;
+    IMFMediaEngine* mediaEngine = nullptr;
+    IMFMediaEngineNotify* mediaEngineNotify = nullptr;
+    bool mediaEnginePlaying = false;
+    double mediaEngineDuration = 0.0;
+    double mediaEnginePosition = 0.0;
+    float mediaEngineVolume = 1.0f;
+    bool mediaEngineMuted = false;
+    RECT mediaPlayRect = {};
+    RECT mediaSeekRect = {};
+    RECT mediaVolumeRect = {};
+    bool mediaSeeking = false;
+    HWND mediaVideoWnd = nullptr;
+    // HTML / Markdown preview via an embedded WebBrowser control.
+    bool htmlPreview = false;
+    IOleObject* htmlOle = nullptr;
+    // Font preview.
+    bool fontPreview = false;
+    std::wstring fontResourcePath;
+    int fontResourceCount = 0;
+    IWebBrowser2* htmlBrowser = nullptr;
+    HWND htmlWindow = nullptr;
     int mediaWidth = 0;
     int mediaHeight = 0;
     // Image zoom and pan. 0 means fit to the panel; 1.0 is the real size, so a
@@ -1289,7 +1316,7 @@ static bool IsNativeDocExtension(const std::wstring& extension) {
     static const wchar_t* const kNative[] = {
         L"docx", L"docm", L"dotx", L"dotm", L"xlsx", L"xlsm", L"xltx",
         L"xltm", L"pptx", L"pptm", L"ppsx", L"ppsm", L"potx", L"potm",
-        L"odt",  L"ods",  L"odp",  L"rtf"};
+        L"odt",  L"ods",  L"odp",  L"rtf", L"epub"};
     for (const wchar_t* name : kNative) {
         if (extension == name) {
             return true;
@@ -2642,6 +2669,30 @@ static bool ReadDocumentContent(const std::wstring& path, std::wstring& raw,
         } else if (extension == L"odp") {
             text = qldoc::ExtractOdf(zip, 2);
             encoding = L"OpenDocument (text only)";
+        } else if (extension == L"epub") {
+            for (const auto& entry : zip.entries) {
+                std::string name = entry.first;
+                std::string lower = name;
+                for (char& c : lower) c = static_cast<char>(tolower(c));
+                if (lower.size() < 6) continue;
+                if (!(lower.rfind(".html") == lower.size() - 5 ||
+                      lower.rfind(".xhtml") == lower.size() - 6 ||
+                      lower.rfind(".htm") == lower.size() - 4)) {
+                    continue;
+                }
+                std::string xml;
+                if (!ReadZipEntry(zip, name, xml)) continue;
+                std::wstring wide = Utf8ToWide(xml);
+                std::wstring stripped;
+                bool inTag = false;
+                for (wchar_t ch : wide) {
+                    if (ch == L'<') { inTag = true; continue; }
+                    if (ch == L'>') { inTag = false; continue; }
+                    if (!inTag) stripped += ch;
+                }
+                text += stripped + L"\n\n";
+            }
+            encoding = L"E-book (text only)";
         } else {
             return false;
         }
@@ -3246,7 +3297,7 @@ static bool MatchesExtension(const std::wstring& extension,
 
 QL_EXT_LIST(kImageExtensions, L"png", L"jpg", L"jpeg", L"jpe", L"jfif",
             L"bmp", L"dib", L"gif", L"tif", L"tiff", L"ico", L"webp",
-            L"heic", L"avif");
+            L"heic", L"avif", L"svg", L"svgz");
 QL_EXT_LIST(kVideoExtensions, L"mp4", L"mpg4", L"mpeg4", L"m4v", L"mkv",
             L"webm", L"avi", L"mov", L"wmv", L"mpg", L"mpeg", L"mpe", L"mts",
             L"m2ts", L"ts", L"flv", L"f4v", L"3gp", L"3g2", L"ogv", L"vob",
@@ -3254,13 +3305,15 @@ QL_EXT_LIST(kVideoExtensions, L"mp4", L"mpg4", L"mpeg4", L"m4v", L"mkv",
 QL_EXT_LIST(kAudioExtensions, L"mp3", L"flac", L"wav", L"m4a", L"aac",
             L"ogg", L"opus", L"wma", L"mid", L"midi");
 QL_EXT_LIST(kPdfExtensions, L"pdf");
+QL_EXT_LIST(kFontExtensions, L"ttf", L"otf", L"woff", L"woff2");
 // Formats shown through a Windows preview handler (registered by Office or
 // another program). Whether a handler exists is checked when the file is opened.
 QL_EXT_LIST(kOfficeExtensions, L"doc", L"docx", L"docm", L"dot", L"dotx",
             L"dotm", L"rtf", L"odt", L"xls", L"xlsx", L"xlsm", L"xlsb",
             L"xlt", L"xltx", L"xltm", L"ods", L"ppt", L"pptx", L"pptm",
             L"pps", L"ppsx", L"ppsm", L"pot", L"potx", L"potm", L"odp",
-            L"vsd", L"vsdx", L"vsdm", L"msg", L"eml", L"xps", L"oxps");
+            L"vsd", L"vsdx", L"vsdm", L"msg", L"eml", L"xps", L"oxps",
+            L"epub");
 
 #undef QL_EXT_LIST
 
@@ -3278,6 +3331,10 @@ static bool IsAudioExtension(const std::wstring& extension) {
 
 static bool IsPdfExtension(const std::wstring& extension) {
     return MatchesExtension(extension, kPdfExtensions, kPdfExtensionsCount);
+}
+
+static bool IsFontExtension(const std::wstring& extension) {
+    return MatchesExtension(extension, kFontExtensions, kFontExtensionsCount);
 }
 
 static bool IsOfficeExtension(const std::wstring& extension) {
@@ -3304,6 +3361,9 @@ static const wchar_t* OfficeKindLabel(const std::wstring& extension) {
     if (starts(L"vsd")) {
         return L"Visio";
     }
+    if (extension == L"epub") {
+        return L"E-book";
+    }
     return L"Document";
 }
 
@@ -3328,11 +3388,81 @@ static void ClearPropertyIcon(PanelState* state) {
     }
 }
 
+class MediaEngineNotify : public IMFMediaEngineNotify {
+public:
+    explicit MediaEngineNotify(HWND panel) : refCount(1), panel(panel) {}
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == __uuidof(IMFMediaEngineNotify)) {
+            *ppv = static_cast<IMFMediaEngineNotify*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refCount); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG count = InterlockedDecrement(&refCount);
+        if (count == 0) delete this;
+        return count;
+    }
+    STDMETHODIMP EventNotify(DWORD event, DWORD_PTR param1, DWORD param2) override {
+        if (panel && IsWindow(panel)) {
+            PostMessageW(panel, QL_WM_MEDIA_EVENT, event,
+                          static_cast<LPARAM>(param1));
+        }
+        return S_OK;
+    }
+private:
+    LONG refCount;
+    HWND panel;
+};
+
+static void ClearHtmlPreview(PanelState* state) {
+    if (!state) return;
+    if (state->htmlBrowser) {
+        state->htmlBrowser->Release();
+        state->htmlBrowser = nullptr;
+    }
+    if (state->htmlOle) {
+        state->htmlOle->Close(OLECLOSE_NOSAVE);
+        state->htmlOle->Release();
+        state->htmlOle = nullptr;
+    }
+    if (state->htmlWindow && IsWindow(state->htmlWindow)) {
+        DestroyWindow(state->htmlWindow);
+    }
+    state->htmlWindow = nullptr;
+    state->htmlPreview = false;
+}
+
 static void ClearMediaPreview(PanelState* state) {
     if (!state) {
         return;
     }
     UnloadPdfPreview(state);
+    if (state->mediaEngine) {
+        state->mediaEngine->Pause();
+        state->mediaEngine->Shutdown();
+        state->mediaEngine->Release();
+        state->mediaEngine = nullptr;
+    }
+    if (state->mediaVideoWnd && IsWindow(state->mediaVideoWnd)) {
+        DestroyWindow(state->mediaVideoWnd);
+    }
+    state->mediaVideoWnd = nullptr;
+    if (state && state->panel && IsWindow(state->panel)) {
+        KillTimer(state->panel, QL_TIMER_MEDIA);
+    }
+    if (state->mediaEngineNotify) {
+        state->mediaEngineNotify->Release();
+        state->mediaEngineNotify = nullptr;
+    }
+    state->mediaEngineActive = false;
+    state->mediaEnginePlaying = false;
+    state->mediaEngineDuration = 0.0;
+    state->mediaEnginePosition = 0.0;
     state->mediaPreview = false;
     state->mediaPending = false;
     if (state->mediaBitmap) {
@@ -3716,6 +3846,61 @@ static HBITMAP LoadWicBitmap(const std::wstring& path, int& width, int& height,
     return result;
 }
 
+static HBITMAP RotateBitmap90(HBITMAP src, int& width, int& height) {
+    if (!src) return nullptr;
+    BITMAP info = {};
+    if (!GetObjectW(src, sizeof(info), &info) || info.bmWidth <= 0 ||
+        info.bmHeight <= 0 || info.bmBitsPixel != 32) {
+        return nullptr;
+    }
+    int srcW = info.bmWidth;
+    int srcH = info.bmHeight;
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = srcH;
+    bmi.bmiHeader.biHeight = -srcW;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dst = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dst || !bits) {
+        if (dst) DeleteObject(dst);
+        return nullptr;
+    }
+    // Read source pixels.
+    std::vector<BYTE> srcPixels(static_cast<size_t>(srcW) * srcH * 4);
+    BITMAPINFO srcInfo = {};
+    srcInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    srcInfo.bmiHeader.biWidth = srcW;
+    srcInfo.bmiHeader.biHeight = -srcH;
+    srcInfo.bmiHeader.biPlanes = 1;
+    srcInfo.bmiHeader.biBitCount = 32;
+    srcInfo.bmiHeader.biCompression = BI_RGB;
+    HDC memSrc = CreateCompatibleDC(nullptr);
+    HGDIOBJ old = SelectObject(memSrc, src);
+    GetDIBits(memSrc, src, 0, srcH, srcPixels.data(), &srcInfo, DIB_RGB_COLORS);
+    SelectObject(memSrc, old);
+    DeleteDC(memSrc);
+
+    for (int y = 0; y < srcH; y++) {
+        for (int x = 0; x < srcW; x++) {
+            const BYTE* s = &srcPixels[(static_cast<size_t>(y) * srcW + x) * 4];
+            int dx = srcH - 1 - y;
+            int dy = x;
+            BYTE* d = reinterpret_cast<BYTE*>(bits) +
+                      (static_cast<size_t>(dy) * srcH + dx) * 4;
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = s[3];
+        }
+    }
+    width = srcH;
+    height = srcW;
+    return dst;
+}
+
 static bool ReadPreviewHandlerClsid(const std::wstring& extension,
                                     CLSID& clsid) {
     static const wchar_t* kHandlerKey =
@@ -3754,6 +3939,37 @@ static void UnloadPdfPreview(PanelState* state) {
     state->previewHandler->Release();
     state->previewHandler = nullptr;
     state->mediaHandler = false;
+}
+
+static void PositionMediaEnginePreview(PanelState* state) {
+    if (!state || !state->mediaEngineActive || !state->mediaVideoWnd ||
+        !IsWindow(state->mediaVideoWnd) || !state->panel ||
+        !IsWindow(state->panel)) {
+        return;
+    }
+    UINT dpi = GetDpiForWindowSafe(state->panel);
+    RECT client = {};
+    GetClientRect(state->panel, &client);
+    RECT body = client;
+    body.left += Scale(16, dpi);
+    body.right -= Scale(16, dpi);
+    body.top = Scale(46, dpi) + Scale(12, dpi);
+    body.bottom = client.bottom - Scale(42, dpi);
+    int controlHeight = Scale(40, dpi);
+    RECT video = body;
+    video.bottom = std::max(video.top, body.bottom - controlHeight);
+    if (video.bottom < video.top) video.bottom = video.top;
+    SetWindowPos(state->mediaVideoWnd, nullptr, video.left, video.top,
+                 video.right - video.left, video.bottom - video.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // Control rects in panel coordinates.
+    state->mediaSeekRect = {body.left, body.bottom - controlHeight + Scale(4, dpi),
+                            body.right, body.bottom - controlHeight + Scale(24, dpi)};
+    state->mediaPlayRect = {body.left, body.bottom - controlHeight + Scale(26, dpi),
+                            body.left + Scale(60, dpi), body.bottom - Scale(4, dpi)};
+    state->mediaVolumeRect = {body.right - Scale(120, dpi),
+                              body.bottom - controlHeight + Scale(26, dpi),
+                              body.right, body.bottom - Scale(4, dpi)};
 }
 
 static void PositionPdfPreview(PanelState* state) {
@@ -4361,6 +4577,57 @@ static void ForceOpaque(HDC dc, const RECT& area) {
     }
 }
 
+struct FontNameCapture {
+    std::wstring name;
+};
+
+static int CALLBACK FontEnumProc(const LOGFONTW* lf, const TEXTMETRICW*,
+                                DWORD, LPARAM lParam) {
+    FontNameCapture* cap = reinterpret_cast<FontNameCapture*>(lParam);
+    if (cap && cap->name.empty()) {
+        cap->name = lf->lfFaceName;
+    }
+    return 0;
+}
+
+static void DrawFontPreview(HDC dc, PanelState* state, UINT dpi,
+                            const RECT& body) {
+    if (!state || !state->fontPreview) return;
+    COLORREF background = state->background != CLR_INVALID
+                              ? state->background
+                              : GetSysColor(COLOR_WINDOW);
+    COLORREF content = ContentTextColor(background);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, content);
+
+    FontNameCapture cap;
+    HDC tmp = CreateCompatibleDC(dc);
+    LOGFONTW lf = {};
+    lf.lfCharSet = DEFAULT_CHARSET;
+    EnumFontFamiliesExW(tmp, &lf, FontEnumProc, reinterpret_cast<LPARAM>(&cap), 0);
+    DeleteDC(tmp);
+
+    const wchar_t* pangram = L"The quick brown fox jumps over the lazy dog.";
+    int sizes[] = {10, 12, 16, 20, 24, 32};
+    int y = body.top;
+    for (int pt : sizes) {
+        HFONT font = CreateFontW(-MulDiv(pt, GetDeviceCaps(dc, LOGPIXELSY), 72),
+                                  0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                  CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                  DEFAULT_PITCH | FF_DONTCARE,
+                                  cap.name.empty() ? L"Segoe UI" : cap.name.c_str());
+        HGDIOBJ old = SelectObject(dc, font);
+        RECT r = {body.left, y, body.right, y + pt * 2 + 8};
+        DrawTextW(dc, pangram, -1, &r, DT_LEFT | DT_TOP | DT_NOPREFIX |
+                                           DT_END_ELLIPSIS);
+        SelectObject(dc, old);
+        DeleteObject(font);
+        y += pt * 2 + 12;
+        if (y > body.bottom) break;
+    }
+}
+
 static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
                              const RECT& body) {
     if (state->mediaHandler) {
@@ -4375,6 +4642,67 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
 
     if (state->mediaPending) {
         DrawLoadingIndicator(dc, state, dpi, body);
+        return;
+    }
+
+    if (state->mediaEngineActive) {
+        COLORREF btnFill = BlendColor(background, content, 18);
+        HBRUSH brush = CreateSolidBrush(btnFill);
+        HPEN pen = CreatePen(PS_SOLID, 1, BlendColor(background, content, 40));
+        HGDIOBJ oldBrush = SelectObject(dc, brush);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        RoundRect(dc, state->mediaPlayRect.left, state->mediaPlayRect.top,
+                  state->mediaPlayRect.right, state->mediaPlayRect.bottom, 8, 8);
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(pen);
+        DeleteObject(brush);
+        SetTextColor(dc, content);
+        const wchar_t* label = state->mediaEnginePlaying ? L"Pause" : L"Play";
+        DrawTextW(dc, label, -1, &state->mediaPlayRect,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        // Seek bar.
+        RECT seek = state->mediaSeekRect;
+        HBRUSH track = CreateSolidBrush(BlendColor(background, content, 25));
+        FillRect(dc, &seek, track);
+        DeleteObject(track);
+        if (state->mediaEngineDuration > 0.0) {
+            int thumbX = seek.left + static_cast<int>(
+                                        (seek.right - seek.left) *
+                                        (state->mediaEnginePosition /
+                                         state->mediaEngineDuration));
+            thumbX = std::max(seek.left, std::min(thumbX, seek.right));
+            RECT filled = {seek.left, seek.top, thumbX, seek.bottom};
+            HBRUSH filledBrush = CreateSolidBrush(content);
+            FillRect(dc, &filled, filledBrush);
+            DeleteObject(filledBrush);
+        }
+
+        // Time text.
+        wchar_t timeText[64] = {};
+        int posSec = static_cast<int>(state->mediaEnginePosition);
+        int durSec = static_cast<int>(state->mediaEngineDuration);
+        swprintf(timeText, 64, L"%02d:%02d / %02d:%02d", posSec / 60,
+                 posSec % 60, durSec / 60, durSec % 60);
+        RECT timeRect = {seek.left, seek.top - Scale(18, dpi), seek.right,
+                         seek.top};
+        DrawTextW(dc, timeText, -1, &timeRect,
+                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        // Volume bar.
+        RECT vol = state->mediaVolumeRect;
+        HBRUSH volTrack = CreateSolidBrush(BlendColor(background, content, 25));
+        FillRect(dc, &vol, volTrack);
+        DeleteObject(volTrack);
+        int volX = vol.left + static_cast<int>((vol.right - vol.left) *
+                                               state->mediaEngineVolume);
+        RECT volFilled = {vol.left, vol.top, volX, vol.bottom};
+        HBRUSH volFilledBrush = CreateSolidBrush(content);
+        FillRect(dc, &volFilled, volFilledBrush);
+        DeleteObject(volFilledBrush);
+        DrawTextW(dc, state->mediaEngineMuted ? L"Muted" : L"Vol", -1, &vol,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         return;
     }
 
@@ -4703,6 +5031,7 @@ enum class ProbeKind {
     Audio,
     Pdf,
     Office,
+    Font,
     Other,
 };
 
@@ -4780,6 +5109,8 @@ static void RunProbe(ProbeResult* result) {
         result->kind = ProbeKind::Pdf;
     } else if (IsOfficeExtension(extension)) {
         result->kind = ProbeKind::Office;
+    } else if (IsFontExtension(extension)) {
+        result->kind = ProbeKind::Font;
     } else {
         result->kind = ProbeKind::Other;
     }
@@ -4876,6 +5207,7 @@ static void ResetPreviewState(PanelState* state) {
     ClearEntries(state);
     ClearTextPreview(state);
     ClearMediaPreview(state);
+    ClearHtmlPreview(state);
     ClearPropertyIcon(state);
     state->propType.clear();
     state->propSize.clear();
@@ -4917,6 +5249,112 @@ static void FallbackDocumentPreview(PanelState* state, ULONGLONG size) {
 
 // Runs on the UI thread when the probe is done: swaps the previous preview for
 // the new one. Takes ownership of the icon and thumbnail it uses.
+static bool StartMediaEnginePreview(PanelState* state) {
+    if (!state || !state->panel || !IsWindow(state->panel) || state->path.empty()) {
+        return false;
+    }
+    ClearMediaPreview(state);
+    state->mediaKind = state->mediaKind.empty() ? L"Media" : state->mediaKind;
+    state->mediaPreview = true;
+    state->mediaPending = false;
+    state->mediaEngineActive = true;
+    state->mediaEngineNotify = new MediaEngineNotify(state->panel);
+    IMFMediaEngineClassFactory* factory = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr,
+                                  CLSCTX_INPROC_SERVER,
+                                  IID_IMFMediaEngineClassFactory,
+                                  (void**)&factory);
+    if (FAILED(hr) || !factory) {
+        if (state->mediaEngineNotify) {
+            state->mediaEngineNotify->Release();
+            state->mediaEngineNotify = nullptr;
+        }
+        state->mediaEngineActive = false;
+        return false;
+    }
+    MF_MEDIA_ENGINE_INIT_PARAMS params = {};
+    params.cbSize = sizeof(params);
+    params.hWnd = state->panel;
+    params.pMES = state->mediaEngineNotify;
+    params.dwFlags = 0;
+    IMFMediaEngine* engine = nullptr;
+    hr = factory->CreateInstance(0, &params, &engine);
+    factory->Release();
+    if (FAILED(hr) || !engine) {
+        if (state->mediaEngineNotify) {
+            state->mediaEngineNotify->Release();
+            state->mediaEngineNotify = nullptr;
+        }
+        state->mediaEngineActive = false;
+        return false;
+    }
+    if (!state->mediaVideoWnd || !IsWindow(state->mediaVideoWnd)) {
+        state->mediaVideoWnd = CreateWindowExW(0, L"STATIC", L"",
+                                               WS_CHILD | WS_VISIBLE |
+                                                   WS_CLIPCHILDREN,
+                                               0, 0, 10, 10, state->panel,
+                                               nullptr, g_instance, nullptr);
+    }
+    state->mediaEngine = engine;
+    if (state->mediaVideoWnd) {
+        engine->SetVideoWindow(state->mediaVideoWnd);
+    }
+    BSTR url = SysAllocString(state->path.c_str());
+    if (url) {
+        engine->SetSource(url);
+        SysFreeString(url);
+    }
+    engine->Load();
+    state->mediaEngineVolume = 1.0f;
+    engine->SetVolume(state->mediaEngineVolume);
+    return true;
+}
+
+static bool StartHtmlPreview(PanelState* state, const std::wstring& url) {
+    if (!state || !state->panel || !IsWindow(state->panel)) return false;
+    ClearHtmlPreview(state);
+    state->htmlPreview = true;
+    IOleObject* ole = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_WebBrowser, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_IOleObject, (void**)&ole);
+    if (FAILED(hr) || !ole) {
+        state->htmlPreview = false;
+        return false;
+    }
+    ole->SetClientSite(nullptr);
+    RECT rect = {};
+    GetClientRect(state->panel, &rect);
+    rect.left += Scale(16, GetDpiForWindowSafe(state->panel));
+    rect.right -= Scale(16, GetDpiForWindowSafe(state->panel));
+    rect.top = Scale(46, GetDpiForWindowSafe(state->panel)) + Scale(12, GetDpiForWindowSafe(state->panel));
+    rect.bottom -= Scale(42, GetDpiForWindowSafe(state->panel));
+    hr = ole->DoVerb(OLEIVERB_INPLACEACTIVATE, nullptr, nullptr, 0,
+                     state->panel, &rect);
+    if (FAILED(hr)) {
+        ole->Release();
+        state->htmlPreview = false;
+        return false;
+    }
+    IWebBrowser2* browser = nullptr;
+    if (SUCCEEDED(ole->QueryInterface(IID_IWebBrowser2, (void**)&browser)) && browser) {
+        state->htmlBrowser = browser;
+        state->htmlOle = ole;
+        SHANDLE_PTR hwnd = 0;
+        browser->get_HWND(&hwnd);
+        state->htmlWindow = (HWND)hwnd;
+        VARIANT empty;
+        VariantInit(&empty);
+        empty.vt = VT_EMPTY;
+        BSTR bstrUrl = SysAllocString(url.c_str());
+        browser->Navigate(bstrUrl, &empty, &empty, &empty, &empty);
+        SysFreeString(bstrUrl);
+        return true;
+    }
+    ole->Release();
+    state->htmlPreview = false;
+    return false;
+}
+
 static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
     if (!state || !result || result->generation != state->loadGeneration) {
         return;
@@ -4984,6 +5422,19 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                     state->mediaWidth = result->thumbnailWidth;
                     state->mediaHeight = result->thumbnailHeight;
                 }
+                ShowMediaLoading(state);
+                if (!StartMediaEnginePreview(state)) {
+                    std::wstring mediaDiag;
+                    std::wstring mediaExtension = LowerExtension(state->path);
+                    if (LoadPdfPreview(state, L"." + mediaExtension, &mediaDiag)) {
+                        if (state->mediaBitmap) {
+                            DeleteObject(state->mediaBitmap);
+                            state->mediaBitmap = nullptr;
+                        }
+                        state->mediaWidth = 0;
+                        state->mediaHeight = 0;
+                    }
+                }
             }
             break;
         case ProbeKind::Pdf:
@@ -5000,7 +5451,13 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                 ShowMediaLoading(state);
                 state->mediaPreview = true;
                 state->mediaPending = false;
-                LoadPdfPreview(state);
+                std::wstring pdfDiag;
+                if (!LoadPdfPreview(state, L".pdf", &pdfDiag)) {
+                    ClearMediaPreview(state);
+                    state->mediaPreview = false;
+                    state->propNote =
+                        L"No PDF preview is available: " + pdfDiag + L".";
+                }
             }
             break;
         case ProbeKind::Office:
@@ -5011,7 +5468,14 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                     L"This document is too large to preview here.";
             } else {
                 std::wstring extension = LowerExtension(state->path);
-                if (IsNativeDocExtension(extension)) {
+                // Prefer a registered preview handler (Office, etc.) for rich
+                // rendering when one is available.
+                std::wstring diag;
+                if (LoadPdfPreview(state, L"." + extension, &diag)) {
+                    state->mediaKind = OfficeKindLabel(extension);
+                    state->mediaBytes = result->size;
+                    state->mediaPreview = true;
+                } else if (IsNativeDocExtension(extension)) {
                     // Modern documents: the text is read straight from the
                     // file on a worker thread and shown as a text preview.
                     StartTextLoad(state, true);
@@ -5022,13 +5486,118 @@ static void ApplyProbeResult(PanelState* state, ProbeResult* result) {
                 }
             }
             break;
-        case ProbeKind::Other:
+        case ProbeKind::Font:
             if (result->cloudOnly) {
                 state->propNote = cloudNote;
+            } else {
+                if (state->fontPreview && !state->fontResourcePath.empty()) {
+                    RemoveFontResourceExW(state->fontResourcePath.c_str(),
+                                          FR_PRIVATE, nullptr);
+                }
+                state->fontPreview = true;
+                state->fontResourcePath = state->path;
+                state->fontResourceCount = AddFontResourceExW(
+                    state->path.c_str(), FR_PRIVATE, nullptr);
+                state->propType = result->typeName;
+                state->propSize = FormatEntrySize(result->size);
+                state->propModified = FormatPropertyDate(result->modified);
+            }
+            break;
+        case ProbeKind::Other: {
+            std::wstring ext = LowerExtension(state->path);
+            if (result->cloudOnly) {
+                state->propNote = cloudNote;
+            } else if (ext == L"html" || ext == L"htm") {
+                std::wstring url = L"file:///";
+                for (wchar_t c : state->path) {
+                    if (c == L'\\') url += L'/';
+                    else url += c;
+                }
+                state->mediaPreview = false;
+                StartHtmlPreview(state, url);
+            } else if (ext == L"md" || ext == L"markdown") {
+                // Read the file and convert Markdown to HTML in a temp file.
+                HANDLE file = CreateFileW(state->path.c_str(), GENERIC_READ,
+                                          FILE_SHARE_READ, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                          nullptr);
+                std::wstring md;
+                if (file != INVALID_HANDLE_VALUE) {
+                    LARGE_INTEGER sz = {};
+                    GetFileSizeEx(file, &sz);
+                    std::vector<char> buf(static_cast<size_t>(sz.QuadPart) + 1, 0);
+                    DWORD read = 0;
+                    ReadFile(file, buf.data(), static_cast<DWORD>(sz.QuadPart),
+                             &read, nullptr);
+                    CloseHandle(file);
+                    buf[read] = 0;
+                    // Convert UTF-8 to wide.
+                    int wlen = MultiByteToWideChar(CP_UTF8, 0, buf.data(), -1,
+                                                   nullptr, 0);
+                    if (wlen > 0) {
+                        md.resize(wlen - 1);
+                        MultiByteToWideChar(CP_UTF8, 0, buf.data(), -1,
+                                            md.data(), wlen);
+                    }
+                }
+                // Minimal Markdown -> HTML.
+                std::wstring html = L"<!DOCTYPE html><html><head><meta charset='utf-8'><style>body{font-family:Segoe UI,sans-serif;padding:16px;}pre{white-space:pre-wrap;}code{background:#eee;padding:2px 4px;}</style></head><body>";
+                // Headings
+                size_t i = 0;
+                std::wstring line;
+                auto flush = [&]() {
+                    if (line.empty()) return;
+                    if (line.rfind(L"# ", 0) == 0) {
+                        html += L"<h1>" + line.substr(2) + L"</h1>";
+                    } else if (line.rfind(L"## ", 0) == 0) {
+                        html += L"<h2>" + line.substr(3) + L"</h2>";
+                    } else if (line.rfind(L"### ", 0) == 0) {
+                        html += L"<h3>" + line.substr(4) + L"</h3>";
+                    } else {
+                        html += L"<p>" + line + L"</p>";
+                    }
+                    line.clear();
+                };
+                for (wchar_t c : md) {
+                    if (c == L'\n') flush();
+                    else line += c;
+                }
+                flush();
+                html += L"</body></html>";
+                // Write temp file.
+                wchar_t tempPath[MAX_PATH] = {};
+                GetTempPathW(MAX_PATH, tempPath);
+                std::wstring tempFile = std::wstring(tempPath) + L"quicklook_md.html";
+                HANDLE tf = CreateFileW(tempFile.c_str(), GENERIC_WRITE, 0,
+                                        nullptr, CREATE_ALWAYS,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (tf != INVALID_HANDLE_VALUE) {
+                    std::string utf8;
+                    int len = WideCharToMultiByte(CP_UTF8, 0, html.c_str(),
+                                                  -1, nullptr, 0, nullptr,
+                                                  nullptr);
+                    if (len > 0) {
+                        utf8.resize(len - 1);
+                        WideCharToMultiByte(CP_UTF8, 0, html.c_str(), -1,
+                                            utf8.data(), len, nullptr, nullptr);
+                    }
+                    DWORD written = 0;
+                    WriteFile(tf, utf8.data(), static_cast<DWORD>(utf8.size()),
+                              &written, nullptr);
+                    CloseHandle(tf);
+                }
+                std::wstring url = L"file:///";
+                for (wchar_t c : tempFile) {
+                    if (c == L'\\') url += L'/';
+                    else url += c;
+                }
+                state->mediaPreview = false;
+                StartHtmlPreview(state, url);
             } else {
                 StartTextLoad(state);
             }
             break;
+        }
     }
 
     ApplyFilter(state);
@@ -7444,6 +8013,26 @@ static void LayoutPanelContent(PanelState* state) {
     if (state->mediaHandler) {
         PositionPdfPreview(state);
     }
+    if (state->mediaEngineActive) {
+        PositionMediaEnginePreview(state);
+    }
+    if (state->htmlPreview && state->htmlOle) {
+        UINT dpi = GetDpiForWindowSafe(state->panel);
+        RECT client = {};
+        GetClientRect(state->panel, &client);
+        RECT body = client;
+        body.left += Scale(16, dpi);
+        body.right -= Scale(16, dpi);
+        body.top = Scale(46, dpi) + Scale(12, dpi);
+        body.bottom = client.bottom - Scale(42, dpi);
+        IOleInPlaceObject* inPlace = nullptr;
+        if (SUCCEEDED(state->htmlOle->QueryInterface(IID_IOleInPlaceObject,
+                                                     (void**)&inPlace)) &&
+            inPlace) {
+            inPlace->SetObjectRects(&body, &body);
+            inPlace->Release();
+        }
+    }
 
     ClampScroll(state);
 }
@@ -8179,6 +8768,10 @@ static void DrawPanel(HDC dc, const RECT& client, PanelState* state) {
         DrawTextPreview(dc, state, dpi, body);
     } else if (state->mediaPreview) {
         DrawMediaPreview(dc, state, dpi, body);
+    } else if (state->fontPreview) {
+        DrawFontPreview(dc, state, dpi, body);
+    } else if (state->htmlPreview) {
+        // The embedded browser paints itself.
     } else {
         DrawPropertiesPreview(dc, state, dpi, body);
     }
@@ -8421,108 +9014,48 @@ static void LayoutState(PanelState* state) {
         return;
     }
 
-    UINT dpi = GetDpiForWindowSafe(state->panel);
-    RECT client = {};
-    GetClientRect(state->parent, &client);
+     UINT dpi = GetDpiForWindowSafe(state->panel);
+     RECT topRect = {};
+     GetWindowRect(state->top, &topRect);
+     int topWidth = topRect.right - topRect.left;
+     int topHeight = topRect.bottom - topRect.top;
 
-    int deltaWidth = client.right - state->parentClient.right;
-    int deltaHeight = client.bottom - state->parentClient.bottom;
-    if (deltaWidth || deltaHeight) {
-        state->viewFull.right += deltaWidth;
-        state->viewFull.bottom += deltaHeight;
-        state->parentClient = client;
-    }
+     // Independent popup: never shrink Explorer's file list, just float above
+     // the Explorer window.
+     int panelWidth = std::min(Scale(760, dpi), std::max(Scale(360, dpi),
+                                                          topWidth * 2 / 3));
+     int panelHeight = std::min(Scale(620, dpi),
+                               std::max(Scale(260, dpi), topHeight * 2 / 3));
+     int x = topRect.left + (topWidth - panelWidth) / 2;
+     int y = topRect.top + (topHeight - panelHeight) / 2;
 
-    state->viewFull.left = std::max(0L, state->viewFull.left);
-    state->viewFull.top = std::max(0L, state->viewFull.top);
-    state->viewFull.right = std::min(client.right, state->viewFull.right);
-    state->viewFull.bottom = std::min(client.bottom, state->viewFull.bottom);
+     // Keep inside the work area of the monitor.
+     HMONITOR monitor = MonitorFromWindow(state->top, MONITOR_DEFAULTTONEAREST);
+     MONITORINFO monitorInfo = {};
+     monitorInfo.cbSize = sizeof(monitorInfo);
+     if (GetMonitorInfoW(monitor, &monitorInfo)) {
+         if (x < monitorInfo.rcWork.left) {
+             x = monitorInfo.rcWork.left;
+         }
+         if (y < monitorInfo.rcWork.top) {
+             y = monitorInfo.rcWork.top;
+         }
+         if (x + panelWidth > monitorInfo.rcWork.right) {
+             x = std::max(monitorInfo.rcWork.left,
+                          monitorInfo.rcWork.right - panelWidth);
+         }
+         if (y + panelHeight > monitorInfo.rcWork.bottom) {
+             y = std::max(monitorInfo.rcWork.top,
+                          monitorInfo.rcWork.bottom - panelHeight);
+         }
+     }
 
-    int viewWidth = state->viewFull.right - state->viewFull.left;
-    int viewHeight = state->viewFull.bottom - state->viewFull.top;
-    if (viewWidth < 1 || viewHeight < 1) {
-        return;
-    }
-
-    RECT panel = {};
-    int newViewWidth = viewWidth;
-    int newViewHeight = viewHeight;
-    bool reflow = g_reflowColumns.load();
-
-    if (viewWidth < Scale(760, dpi)) {
-        int panelHeight = std::min(Scale(380, dpi), viewHeight / 2);
-        panelHeight = std::max(panelHeight, Scale(180, dpi));
-        if (reflow) {
-            newViewHeight = std::max(1, viewHeight - panelHeight);
-        }
-        panel = {state->viewFull.left, state->viewFull.top + viewHeight -
-                                           panelHeight,
-                 state->viewFull.right, state->viewFull.bottom};
-        state->dockRight = false;
-    } else {
-        int panelWidth =
-            std::min(Scale(520, dpi), std::max(Scale(320, dpi), viewWidth / 2));
-        int userWidthDip = g_panelWidthDip.load();
-        if (userWidthDip > 0) {
-            panelWidth = Scale(userWidthDip, dpi);
-        }
-        // Keep the panel usable, and leave room for the file list itself.
-        int minimumPanel = Scale(300, dpi);
-        int maximumPanel = std::max(minimumPanel, viewWidth - Scale(260, dpi));
-        panelWidth = std::min(std::max(panelWidth, minimumPanel), maximumPanel);
-        state->dockRight = true;
-        if (reflow) {
-            newViewWidth = std::max(1, viewWidth - panelWidth);
-        }
-        panel = {state->viewFull.left + viewWidth - panelWidth,
-                 state->viewFull.top, state->viewFull.right,
-                 state->viewFull.bottom};
-    }
-
-    // While the panel edge is being dragged, the expensive relayouts (Explorer's
-    // own file list and the embedded browser) run at most every ~40 ms. In
-    // between, only the panel itself moves, which is cheap, and a short timer
-    // guarantees a final up-to-date layout if the mouse pauses.
-    if (state->liveResize) {
-        ULONGLONG now = GetTickCount64();
-        if (now - state->lastLiveLayout < 40) {
-            SetWindowPos(state->panel, nullptr, panel.left, panel.top,
-                         panel.right - panel.left, panel.bottom - panel.top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-            SetTimer(state->panel, QL_TIMER_LIVE_LAYOUT, 45, nullptr);
-            return;
-        }
-        state->lastLiveLayout = now;
-    }
-
-    if (reflow) {
-        SetWindowPos(state->view, nullptr, state->viewFull.left,
-                     state->viewFull.top, newViewWidth, newViewHeight,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-        if (!state->liveResize) {
-            ScaleColumns(state, newViewWidth, dpi);
-        }
-    } else {
-        if (state->columnsSaved) {
-            RestoreColumns(state);
-            ReleaseColumns(state);
-        }
-        SetWindowPos(state->view, nullptr, state->viewFull.left,
-                     state->viewFull.top, viewWidth, viewHeight,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-
-    SetWindowPos(state->panel, HWND_TOP, panel.left, panel.top,
-                 panel.right - panel.left, panel.bottom - panel.top,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    LayoutPanelContent(state);
-    if (!state->liveResize)
-        Wh_Log(L"layout: view=%p parent=%p client=%ld,%ld viewFull=%ld,%ld,%ld,%ld panel=%ld,%ld,%ld,%ld view=%dx%d",
-          (void*)state->view, (void*)state->parent, client.right, client.bottom,
-          state->viewFull.left, state->viewFull.top, state->viewFull.right,
-          state->viewFull.bottom, panel.left, panel.top, panel.right,
-          panel.bottom, newViewWidth, newViewHeight);
-    InvalidateRect(state->panel, nullptr, TRUE);
+     state->dockRight = false;
+     SetWindowPos(state->panel, HWND_TOP, x, y, panelWidth, panelHeight,
+                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
+     LayoutPanelContent(state);
+     InvalidateRect(state->panel, nullptr, TRUE);
+     return;
 }
 
 static void ReleaseBackBuffer(PanelState* state) {
@@ -9542,6 +10075,60 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                 return 0;
             }
 
+            if (state->mediaEngineActive) {
+                if (PtInRect(&state->mediaPlayRect, point)) {
+                    if (state->mediaEnginePlaying) {
+                        state->mediaEngine->Pause();
+                    } else {
+                        state->mediaEngine->Play();
+                    }
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    return 0;
+                }
+                if (PtInRect(&state->mediaSeekRect, point)) {
+                    if (state->mediaEngineDuration > 0.0) {
+                        double frac = static_cast<double>(point.x -
+                                                          state->mediaSeekRect.left) /
+                                      std::max(1, state->mediaSeekRect.right -
+                                                      state->mediaSeekRect.left);
+                        frac = std::max(0.0, std::min(1.0, frac));
+                        state->mediaEngine->SetCurrentTime(
+                            frac * state->mediaEngineDuration);
+                        state->mediaEnginePosition = frac * state->mediaEngineDuration;
+                        InvalidateRect(hwnd, nullptr, TRUE);
+                    }
+                    return 0;
+                }
+                if (PtInRect(&state->mediaVolumeRect, point)) {
+                    state->mediaEngineMuted = !state->mediaEngineMuted;
+                    if (state->mediaEngineMuted) {
+                        state->mediaEngine->SetVolume(0.0f);
+                    } else {
+                        state->mediaEngine->SetVolume(state->mediaEngineVolume);
+                    }
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    return 0;
+                }
+            }
+
+            if (state->mediaPreview && state->mediaKind == L"Image" &&
+                (GetKeyState(VK_SHIFT) & 0x8000) &&
+                PtInRect(&state->mediaRect, point)) {
+                int newWidth = state->mediaWidth;
+                int newHeight = state->mediaHeight;
+                HBITMAP rotated = RotateBitmap90(state->mediaBitmap, newWidth,
+                                                newHeight);
+                if (rotated) {
+                    DeleteObject(state->mediaBitmap);
+                    state->mediaBitmap = rotated;
+                    state->mediaWidth = newWidth;
+                    state->mediaHeight = newHeight;
+                    std::swap(state->mediaSourceWidth, state->mediaSourceHeight);
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                }
+                return 0;
+            }
+
             // A zoomed image pans with the left button held.
             if (state->mediaPreview && state->mediaZoom > 0.0 &&
                 PtInRect(&state->mediaRect, point)) {
@@ -9910,6 +10497,37 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
             delete result;
             return 0;
         }
+        case QL_WM_MEDIA_EVENT: {
+            if (state && state->mediaEngine) {
+                DWORD event = static_cast<DWORD>(wParam);
+                switch (event) {
+                    case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
+                        state->mediaEngineDuration = state->mediaEngine->GetDuration();
+                        break;
+                    case MF_MEDIA_ENGINE_EVENT_PLAY:
+                    case MF_MEDIA_ENGINE_EVENT_PLAYING:
+                        state->mediaEnginePlaying = true;
+                        SetTimer(state->panel, QL_TIMER_MEDIA, 250, nullptr);
+                        break;
+                    case MF_MEDIA_ENGINE_EVENT_PAUSE:
+                    case MF_MEDIA_ENGINE_EVENT_ENDED:
+                        state->mediaEnginePlaying = (event == MF_MEDIA_ENGINE_EVENT_PLAYING);
+                        if (event == MF_MEDIA_ENGINE_EVENT_ENDED) {
+                            state->mediaEnginePosition = 0.0;
+                            state->mediaEngine->SetCurrentTime(0.0);
+                        }
+                        KillTimer(state->panel, QL_TIMER_MEDIA);
+                        break;
+                    default:
+                        break;
+                }
+                if (state->mediaEngine) {
+                    state->mediaEngine->GetCurrentTime(&state->mediaEnginePosition);
+                }
+                InvalidateRect(state->panel, nullptr, TRUE);
+            }
+            return 0;
+        }
         case WM_TIMER:
             if (wParam == QL_TIMER_SELECTION) {
                 RefreshSelection(state);
@@ -9927,6 +10545,15 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                     TickSpinner(state);
                 } else {
                     KillTimer(hwnd, QL_TIMER_SPINNER);
+                }
+                return 0;
+            }
+            if (wParam == QL_TIMER_MEDIA) {
+                if (state && state->mediaEngine) {
+                    state->mediaEngine->GetCurrentTime(&state->mediaEnginePosition);
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                } else {
+                    KillTimer(hwnd, QL_TIMER_MEDIA);
                 }
                 return 0;
             }
@@ -10082,6 +10709,12 @@ static void DestroyState(PanelState* state, bool removeFromMap) {
         state->filterBrush = nullptr;
     }
     ClearMediaPreview(state);
+    if (state->fontPreview && !state->fontResourcePath.empty()) {
+        RemoveFontResourceExW(state->fontResourcePath.c_str(), FR_PRIVATE, nullptr);
+    }
+    state->fontPreview = false;
+    state->fontResourcePath.clear();
+    state->fontResourceCount = 0;
     ClearPropertyIcon(state);
     ReleaseBackBuffer(state);
     ReleaseCom(state->shellView);
@@ -10172,18 +10805,31 @@ static PanelState* EnsureState(HWND top, IShellView** outView = nullptr) {
                         reinterpret_cast<POINT*>(&state->viewFull), 2);
         GetClientRect(parent, &state->parentClient);
 
-        state->panel = CreateWindowExW(
-            0, g_panelClass, L"",
-            WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, 10, 10, parent,
-            nullptr, g_instance, state);
-        if (!state->panel) {
-            Wh_Log(L"panel create failed: parent=%p class=%s err=%lu",
-                  (void*)parent, ClassNameOf(parent).c_str(), GetLastError());
-            delete state;
-            ReleaseCom(webBrowser);
-            shellView->Release();
-            return nullptr;
-        }
+         // Independent floating popup instead of a docked child panel: rounded
+         // corners and an acrylic glass backdrop give it its own window.
+         state->panel = CreateWindowExW(
+             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, g_panelClass, L"",
+             WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 10, 10,
+             state->top, nullptr, g_instance, state);
+         if (!state->panel) {
+             Wh_Log(L"panel create failed: owner=%p class=%s err=%lu",
+                   (void*)state->top, ClassNameOf(parent).c_str(), GetLastError());
+             delete state;
+             ReleaseCom(webBrowser);
+             shellView->Release();
+             return nullptr;
+         }
+         {
+             DWORD cornerPreference = 2; // DWMWCP_ROUND
+             DwmSetWindowAttribute(state->panel, 33, // DWMWA_WINDOW_CORNER_PREFERENCE
+                                   &cornerPreference, sizeof(cornerPreference));
+             BOOL darkMode = g_panelDark.load() ? TRUE : FALSE;
+             DwmSetWindowAttribute(state->panel, 20, // DWMWA_USE_IMMERSIVE_DARK_MODE
+                                   &darkMode, sizeof(darkMode));
+             DWORD backdrop = 2; // DWMSBT_TRANSIENTWINDOW (acrylic)
+             DwmSetWindowAttribute(state->panel, 38, // DWMWA_SYSTEMBACKDROP_TYPE
+                                   &backdrop, sizeof(backdrop));
+         }
         Wh_Log(L"panel created: panel=%p parent=%p", (void*)state->panel,
               (void*)parent);
 
@@ -10486,6 +11132,15 @@ static LRESULT CALLBACK TopSubclassProc(HWND hwnd, UINT message,
         RefreshColorsOnExplorerThread(hwnd);
     }
 
+    // Keep the floating popup aligned with its Explorer window.
+    if (message == WM_MOVE || message == WM_SIZE ||
+        message == WM_WINDOWPOSCHANGED) {
+        PanelState* openState = FindOpenStateForTop(hwnd);
+        if (openState && openState->open) {
+            LayoutState(openState);
+        }
+    }
+
     // Closing the window: the Details columns go back to normal before
     // Explorer saves the folder's view settings.
     if (message == WM_CLOSE) {
@@ -10736,7 +11391,7 @@ static void StopHookThread() {
 // ---------------------------------------------------------------------------
 
 static void LoadSettings() {
-    g_reflowColumns = Wh_GetIntSetting(L"reflowColumns") != 0;
+    g_reflowColumns = false;
     g_textRememberOptions = Wh_GetIntSetting(L"textRememberOptions") != 0;
     g_defaultTextLineNumbers = Wh_GetIntSetting(L"textLineNumbers") != 0;
     g_defaultTextZebra = Wh_GetIntSetting(L"textZebra") != 0;
