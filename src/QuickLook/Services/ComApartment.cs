@@ -1,35 +1,49 @@
 using System;
-using System.Threading;
 using System.Runtime.InteropServices;
-using Windows.Win32;
-using Windows.Win32.System.Com;
+using System.Threading;
 
 namespace QuickLook.Services;
 
-/// <summary>
-/// RAII wrapper ensuring every COM-touching worker thread calls CoInitializeEx on entry.
-/// </summary>
 public sealed class ComApartment : IDisposable
 {
-    private readonly ApartmentState _state;
-    private bool _initialized;
+    private const uint COINIT_APARTMENTTHREADED = 0x2;
+    private const uint COINIT_MULTITHREADED = 0x0;
+    private const uint COINIT_DISABLE_OLE1DDE = 0x4;
+    private const int S_FALSE = 1;
+    private const int RPC_E_CHANGED_MODE = unchecked((int)0x80010106);
+
+    private readonly bool _shouldUninitialize;
     private bool _disposed;
 
-    public ComApartment(ApartmentState state = ApartmentState.STA)
+    private ComApartment(bool shouldUninitialize) => _shouldUninitialize = shouldUninitialize;
+
+    public static ComApartment Enter(bool sta = true)
     {
-        _state = state;
-        PInvoke.CoInitializeEx(null, state == ApartmentState.STA ? COINIT.COINIT_APARTMENTTHREADED : COINIT.COINIT_MULTITHREADED);
-        _initialized = true;
+        uint flags = sta
+            ? COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
+            : COINIT_MULTITHREADED;
+        int hr = CoInitializeEx(IntPtr.Zero, flags);
+        if (hr < 0 && hr != RPC_E_CHANGED_MODE)
+        {
+            Marshal.ThrowExceptionForHR(hr);
+        }
+        bool shouldUninit = hr >= 0 && hr != S_FALSE;
+        return new ComApartment(shouldUninit);
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        if (_initialized)
+        if (_shouldUninitialize)
         {
-            PInvoke.CoUninitialize();
-            _initialized = false;
+            CoUninitialize();
         }
     }
+
+    [LibraryImport("ole32.dll")]
+    private static partial int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
+
+    [LibraryImport("ole32.dll")]
+    private static partial void CoUninitialize();
 }

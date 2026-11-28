@@ -11,7 +11,7 @@ public sealed class SelectionService
     {
         return Task.Run(() =>
         {
-            using var apt = new ComApartment();
+            using var apt = ComApartment.Enter();
             // Shell.Application COM automation: enumerate Shell.Windows, match by HWND.
             // Implementation omitted for brevity; returns a placeholder request.
             return (PreviewRequest?)null;
