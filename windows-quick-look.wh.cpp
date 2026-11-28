@@ -598,6 +598,14 @@ struct PanelState {
 
 static std::map<HWND, PanelState*> g_states;
 static std::mutex g_stateLock;
+
+// RAII guard for every access to g_states, as recommended by the stability review.
+class StateGuard {
+public:
+    StateGuard() { g_stateLock.lock(); }
+    ~StateGuard() { g_stateLock.unlock(); }
+    std::map<HWND, PanelState*>& get() { return g_states; }
+};
 // Media Foundation is started once; the video frame fallback needs it.
 static std::atomic<bool> g_mediaFoundation{false};
 static std::atomic<bool> g_unloading{false};
@@ -3614,7 +3622,14 @@ struct TextLoadResult {
     bool darkMode = false;
 };
 
+struct ComInitGuard {
+    HRESULT hr;
+    ComInitGuard() { hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED); }
+    ~ComInitGuard() { if (SUCCEEDED(hr)) CoUninitialize(); }
+};
+
 static DWORD WINAPI TextLoadThreadProc(void* parameter) {
+    ComInitGuard comInit;
     TextLoadResult* result = static_cast<TextLoadResult*>(parameter);
     CancelCheck cancel{&result->token, result->generation};
     if (cancel()) {
@@ -5155,7 +5170,7 @@ static DWORD WINAPI ImageLoadThreadProc(void* parameter) {
         delete result;
         return 0;
     }
-    HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ComInitGuard comInit;
     if (!cancel()) {
         result->bitmap =
             LoadWicBitmap(result->path, result->width, result->height,
@@ -5175,9 +5190,6 @@ static DWORD WINAPI ImageLoadThreadProc(void* parameter) {
                 result->sourceHeight = 0;
             }
         }
-    }
-    if (SUCCEEDED(comResult)) {
-        CoUninitialize();
     }
     result->ok = result->bitmap != nullptr;
     if (cancel()) {
@@ -6303,11 +6315,8 @@ static void RunProbe(ProbeResult* result) {
 
 static DWORD WINAPI ProbeThreadProc(void* parameter) {
     ProbeResult* result = static_cast<ProbeResult*>(parameter);
-    HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ComInitGuard comInit;
     RunProbe(result);
-    if (SUCCEEDED(comResult)) {
-        CoUninitialize();
-    }
     bool stale = result->token && result->token->load() != result->generation;
     if (stale || !result->panel ||
         !PostMessageW(result->panel, QL_WM_PROBE_DONE, 0,
@@ -12847,11 +12856,10 @@ void Wh_ModUninit() {
             SendMessageW(window, QL_WM_CLEANUP, 0, 0);
         }
 
+        ULONGLONG cleanupStart = GetTickCount64();
         for (;;) {
             {
                 std::lock_guard<std::mutex> lock(g_cleanupMutex);
-                // A window destroyed before its posted cleanup ran dropped
-                // that message; its WM_DESTROY already destroyed the state.
                 for (auto it = g_cleanupPending.begin();
                      it != g_cleanupPending.end();) {
                     if (!IsWindow(*it)) {
@@ -12863,6 +12871,10 @@ void Wh_ModUninit() {
                 if (g_cleanupPending.empty()) {
                     break;
                 }
+            }
+            if (GetTickCount64() - cleanupStart >= 5000) {
+                Wh_Log(L"cleanup: timeout waiting for windows");
+                break;
             }
             WaitForSingleObject(g_cleanupEvent, 200);
         }
