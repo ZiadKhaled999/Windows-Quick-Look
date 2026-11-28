@@ -3954,13 +3954,18 @@ static void PositionMediaEnginePreview(PanelState* state) {
                  video.right - video.left, video.bottom - video.top,
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     // Control rects in panel coordinates.
-    state->mediaSeekRect = {body.left, body.bottom - controlHeight + Scale(4, dpi),
-                            body.right, body.bottom - controlHeight + Scale(24, dpi)};
-    state->mediaPlayRect = {body.left, body.bottom - controlHeight + Scale(26, dpi),
-                            body.left + Scale(60, dpi), body.bottom - Scale(4, dpi)};
-    state->mediaVolumeRect = {body.right - Scale(120, dpi),
-                              body.bottom - controlHeight + Scale(26, dpi),
-                              body.right, body.bottom - Scale(4, dpi)};
+    // macOS Quick Look layout: full-width thin seek bar on top, then a centered
+    // circular play button with time on the left and volume on the right.
+    int seekH = Scale(6, dpi);
+    state->mediaSeekRect = {body.left, body.bottom - controlHeight + Scale(2, dpi),
+                            body.right, body.bottom - controlHeight + Scale(2, dpi) + seekH};
+    int btnSize = Scale(36, dpi);
+    int btnLeft = body.left + (body.right - body.left - btnSize) / 2;
+    state->mediaPlayRect = {btnLeft, body.bottom - controlHeight + Scale(12, dpi),
+                            btnLeft + btnSize, body.bottom - controlHeight + Scale(12, dpi) + btnSize};
+    state->mediaVolumeRect = {body.right - Scale(96, dpi),
+                              body.bottom - controlHeight + Scale(20, dpi),
+                              body.right, body.bottom - controlHeight + Scale(40, dpi)};
 }
 
 static void PositionPdfPreview(PanelState* state) {
@@ -4641,13 +4646,12 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
         COLORREF accentText = ColorLuma(accent) > 140 ? RGB(0, 0, 0) : RGB(255, 255, 255);
         HGDIOBJ nullPen = GetStockObject(NULL_PEN);
 
-        // Play button: flat accent pill with a transport glyph.
+        // Play button: circular accent button with a transport glyph.
         HBRUSH btnBrush = CreateSolidBrush(accent);
         HGDIOBJ oldBrush = SelectObject(dc, btnBrush);
         HGDIOBJ oldPen = SelectObject(dc, nullPen);
-        RoundRect(dc, state->mediaPlayRect.left, state->mediaPlayRect.top,
-                  state->mediaPlayRect.right, state->mediaPlayRect.bottom,
-                  Scale(6, dpi), Scale(6, dpi));
+        Ellipse(dc, state->mediaPlayRect.left, state->mediaPlayRect.top,
+                state->mediaPlayRect.right, state->mediaPlayRect.bottom);
         SelectObject(dc, oldPen);
         SelectObject(dc, oldBrush);
         DeleteObject(btnBrush);
@@ -4659,10 +4663,10 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
 
         // Seek bar: thin accent track with a thumb dot.
         RECT seek = state->mediaSeekRect;
-        int trackH = std::max(2, Scale(4, dpi));
+        int trackH = std::max(2, Scale(3, dpi));
         int trackY = seek.top + (seek.bottom - seek.top - trackH) / 2;
         RECT track = {seek.left, trackY, seek.right, trackY + trackH};
-        HBRUSH trackBrush = CreateSolidBrush(BlendColor(background, content, 20));
+        HBRUSH trackBrush = CreateSolidBrush(BlendColor(background, content, 18));
         FillRect(dc, &track, trackBrush);
         DeleteObject(trackBrush);
         if (state->mediaEngineDuration > 0.0) {
@@ -4675,35 +4679,37 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
             HBRUSH fillBrush = CreateSolidBrush(accent);
             FillRect(dc, &filled, fillBrush);
             DeleteObject(fillBrush);
-            int dotR = std::max(2, Scale(4, dpi));
-            RECT thumb = {thumbX - dotR, trackY - dotR, thumbX + dotR, trackY + trackH + dotR};
+            int dotR = std::max(3, Scale(5, dpi));
             HBRUSH thumbBrush = CreateSolidBrush(accent);
             oldBrush = SelectObject(dc, thumbBrush);
-            Ellipse(dc, thumb.left, thumb.top, thumb.right, thumb.bottom);
+            Ellipse(dc, thumbX - dotR, trackY + trackH / 2 - dotR,
+                    thumbX + dotR, trackY + trackH / 2 + dotR);
             SelectObject(dc, oldBrush);
             DeleteObject(thumbBrush);
         }
 
-        // Time text: small and dim, right-aligned under the seek bar.
+        // Time text: small and dim, left of the play button.
         wchar_t timeText[64] = {};
         int posSec = static_cast<int>(state->mediaEnginePosition);
         int durSec = static_cast<int>(state->mediaEngineDuration);
         swprintf(timeText, 64, L"%02d:%02d / %02d:%02d", posSec / 60,
                  posSec % 60, durSec / 60, durSec % 60);
-        RECT timeRect = {seek.left, seek.top - Scale(16, dpi), seek.right, seek.top};
+        RECT timeRect = {body.left, state->mediaPlayRect.top,
+                         state->mediaPlayRect.left - Scale(8, dpi),
+                         state->mediaPlayRect.bottom};
         SetTextColor(dc, BlendColor(background, content, 55));
         DrawTextW(dc, timeText, -1, &timeRect,
                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-        // Volume bar: thin accent slider with a speaker/mute glyph.
+        // Volume: thin accent slider with a mute/volume glyph on the right.
         RECT vol = state->mediaVolumeRect;
-        int volTrackH = std::max(2, Scale(4, dpi));
+        int volTrackH = std::max(2, Scale(3, dpi));
         int volTrackY = vol.top + (vol.bottom - vol.top - volTrackH) / 2;
-        RECT volTrack = {vol.left, volTrackY, vol.right, volTrackY + volTrackH};
-        HBRUSH volTrackBrush = CreateSolidBrush(BlendColor(background, content, 20));
+        RECT volTrack = {vol.left, volTrackY, vol.right - Scale(24, dpi), volTrackY + volTrackH};
+        HBRUSH volTrackBrush = CreateSolidBrush(BlendColor(background, content, 18));
         FillRect(dc, &volTrack, volTrackBrush);
         DeleteObject(volTrackBrush);
-        int volX = vol.left + static_cast<int>((vol.right - vol.left) *
+        int volX = vol.left + static_cast<int>((vol.right - vol.left - Scale(24, dpi)) *
                                                state->mediaEngineVolume);
         RECT volFilled = {vol.left, volTrackY, volX, volTrackY + volTrackH};
         HBRUSH volFilledBrush = CreateSolidBrush(accent);
@@ -4712,8 +4718,9 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, BlendColor(background, content, 60));
         const wchar_t* volLabel = state->mediaEngineMuted ? L"Mute" : L"Vol";
-        DrawTextW(dc, volLabel, -1, &vol,
-                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        RECT volLabelRect = {vol.right - Scale(24, dpi), vol.top, vol.right, vol.bottom};
+        DrawTextW(dc, volLabel, -1, &volLabelRect,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         return;
     }
 
