@@ -4641,6 +4641,106 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
     }
 
     if (state->mediaEngineActive) {
+        // Audio: draw a rotating CD/vinyl disc in the middle instead of a
+        // plain background.
+        if (state->mediaKind == L"Audio") {
+            int cx = (body.left + body.right) / 2;
+            int cy = (body.top + (body.bottom - Scale(48, dpi))) / 2;
+            int outerR = std::min(body.right - body.left, body.bottom - body.top - Scale(48, dpi)) / 2;
+            if (outerR < Scale(40, dpi)) outerR = Scale(40, dpi);
+            int innerR = outerR * 3 / 10;
+            int holeR = std::max(2, outerR / 12);
+
+            // Rotation angle: advances while playing.
+            static DWORD lastTick = 0;
+            static double angle = 0.0;
+            DWORD now = GetTickCount();
+            if (state->mediaEnginePlaying) {
+                double dt = (now - lastTick) / 1000.0;
+                if (dt < 0 || dt > 1.0) dt = 0.016;
+                angle += dt * 2.0; // ~2 rad/s
+            }
+            lastTick = now;
+            // Reduce angle to avoid overflow.
+            while (angle > 6.283185) angle -= 6.283185;
+
+            // Shadow.
+            for (int r = outerR + Scale(4, dpi); r > outerR; r--) {
+                HBRUSH sh = CreateSolidBrush(RGB(0, 0, 0));
+                // approximate shadow with alpha not available; skip
+                DeleteObject(sh);
+            }
+
+            // Outer disc.
+            HBRUSH discBrush = CreateSolidBrush(RGB(20, 20, 22));
+            HGDIOBJ oldBrush = SelectObject(dc, discBrush);
+            HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, cx - outerR, cy - outerR, cx + outerR, cy + outerR);
+            SelectObject(dc, oldPen);
+            SelectObject(dc, oldBrush);
+            DeleteObject(discBrush);
+
+            // Grooves (concentric circles).
+            HPEN groovePen = CreatePen(PS_SOLID, 1, RGB(45, 45, 48));
+            oldPen = SelectObject(dc, groovePen);
+            for (int r = outerR - Scale(4, dpi); r > innerR + Scale(2, dpi); r -= Scale(3, dpi)) {
+                Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+            }
+            SelectObject(dc, oldPen);
+            DeleteObject(groovePen);
+
+            // Rotating highlight stripe.
+            // Draw a thin radial line that rotates.
+            double hx = cos(angle), hy = sin(angle);
+            HPEN hiPen = CreatePen(PS_SOLID, Scale(2, dpi), RGB(90, 90, 95));
+            oldPen = SelectObject(dc, hiPen);
+            MoveToEx(dc, cx, cy, nullptr);
+            LineTo(dc, cx + (int)(outerR * hx), cy + (int)(outerR * hy));
+            SelectObject(dc, oldPen);
+            DeleteObject(hiPen);
+
+            // Center label: album art if available, else accent circle.
+            if (state->mediaBitmap) {
+                // Draw album art clipped to circle.
+                int labelR = innerR + Scale(2, dpi);
+                HDC mem = CreateCompatibleDC(dc);
+                HGDIOBJ prev = SelectObject(mem, state->mediaBitmap);
+                int saved = SaveDC(dc);
+                // Clip to label circle.
+                HRGN rgn = CreateEllipticRgn(cx - labelR, cy - labelR, cx + labelR, cy + labelR);
+                SelectClipRgn(dc, rgn);
+                BITMAP bi = {};
+                GetObjectW(state->mediaBitmap, sizeof(bi), &bi);
+                if (bi.bmWidth > 0 && bi.bmHeight > 0) {
+                    SetStretchBltMode(dc, HALFTONE);
+                    StretchBlt(dc, cx - labelR, cy - labelR, labelR * 2, labelR * 2,
+                               mem, 0, 0, bi.bmWidth, bi.bmHeight, SRCCOPY);
+                }
+                SelectClipRgn(dc, nullptr);
+                DeleteObject(rgn);
+                RestoreDC(dc, saved);
+                SelectObject(mem, prev);
+                DeleteDC(mem);
+            } else {
+                HBRUSH labelBrush = CreateSolidBrush(GetUserAccentColor() == CLR_INVALID ? RGB(100, 100, 110) : GetUserAccentColor());
+                oldBrush = SelectObject(dc, labelBrush);
+                oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+                Ellipse(dc, cx - innerR, cy - innerR, cx + innerR, cy + innerR);
+                SelectObject(dc, oldPen);
+                SelectObject(dc, oldBrush);
+                DeleteObject(labelBrush);
+            }
+
+            // Center hole.
+            HBRUSH holeBrush = CreateSolidBrush(RGB(10, 10, 12));
+            oldBrush = SelectObject(dc, holeBrush);
+            oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, cx - holeR, cy - holeR, cx + holeR, cy + holeR);
+            SelectObject(dc, oldPen);
+            SelectObject(dc, oldBrush);
+            DeleteObject(holeBrush);
+        }
+
         COLORREF accent = state->accent != CLR_INVALID ? state->accent : GetUserAccentColor();
         if (accent == CLR_INVALID) accent = GetSysColor(COLOR_HIGHLIGHT);
         COLORREF accentText = ColorLuma(accent) > 140 ? RGB(0, 0, 0) : RGB(255, 255, 255);
