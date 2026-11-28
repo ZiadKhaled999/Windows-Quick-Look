@@ -471,6 +471,10 @@ struct PanelState {
     double mediaEnginePosition = 0.0;
     float mediaEngineVolume = 1.0f;
     bool mediaEngineMuted = false;
+    // Per-panel CD rotation state (was static/global; fixed for thread safety).
+    double mediaCdAngle = 0.0;
+    DWORD mediaCdLastTick = 0;
+    bool draggingVolume = false;
     RECT mediaPlayRect = {};
     RECT mediaSeekRect = {};
     RECT mediaVolumeRect = {};
@@ -5584,17 +5588,17 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
             int holeR = std::max(2, outerR / 12);
 
             // Rotation angle: advances while playing.
-            static DWORD lastTick = 0;
-            static double angle = 0.0;
             DWORD now = GetTickCount();
-            if (state->mediaEnginePlaying) {
-                double dt = (now - lastTick) / 1000.0;
-                if (dt < 0 || dt > 1.0) dt = 0.016;
-                angle += dt * 2.0; // ~2 rad/s
+            if (state->mediaCdLastTick == 0) {
+                state->mediaCdLastTick = now;
             }
-            lastTick = now;
-            // Reduce angle to avoid overflow.
-            while (angle > 6.283185) angle -= 6.283185;
+            if (state->mediaEnginePlaying) {
+                double dt = (now - state->mediaCdLastTick) / 1000.0;
+                if (dt < 0 || dt > 1.0) dt = 0.016;
+                state->mediaCdAngle += dt * 2.0; // ~2 rad/s
+            }
+            state->mediaCdLastTick = now;
+            while (state->mediaCdAngle > 6.283185) state->mediaCdAngle -= 6.283185;
 
             // Shadow.
             for (int r = outerR + Scale(4, dpi); r > outerR; r--) {
@@ -5623,7 +5627,7 @@ static void DrawMediaPreview(HDC dc, PanelState* state, UINT dpi,
 
             // Rotating highlight stripe.
             // Draw a thin radial line that rotates.
-            double hx = cos(angle), hy = sin(angle);
+            double hx = cos(state->mediaCdAngle), hy = sin(state->mediaCdAngle);
             HPEN hiPen = CreatePen(PS_SOLID, Scale(2, dpi), RGB(90, 90, 95));
             oldPen = SelectObject(dc, hiPen);
             MoveToEx(dc, cx, cy, nullptr);
@@ -11373,11 +11377,30 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                     return 0;
                 }
                 if (PtInRect(&state->mediaVolumeRect, point)) {
-                    state->mediaEngineMuted = !state->mediaEngineMuted;
-                    if (state->mediaEngineMuted) {
-                        state->mediaEngine->SetVolume(0.0f);
+                    UINT dpi = GetDpiForWindowSafe(hwnd);
+                    int labelW = Scale(24, dpi);
+                    int trackRight = state->mediaVolumeRect.right - labelW;
+                    if (point.x >= trackRight) {
+                        state->mediaEngineMuted = !state->mediaEngineMuted;
+                        if (state->mediaEngineMuted) {
+                            state->mediaEngine->SetVolume(0.0f);
+                        } else {
+                            state->mediaEngine->SetVolume(state->mediaEngineVolume);
+                        }
                     } else {
-                        state->mediaEngine->SetVolume(state->mediaEngineVolume);
+                        int trackW = std::max(1, trackRight - state->mediaVolumeRect.left);
+                        float frac = static_cast<float>(point.x - state->mediaVolumeRect.left) /
+                                     static_cast<float>(trackW);
+                        frac = std::max(0.0f, std::min(1.0f, frac));
+                        state->mediaEngineVolume = frac;
+                        state->mediaEngineMuted = frac <= 0.01f;
+                        if (state->mediaEngineMuted) {
+                            state->mediaEngine->SetVolume(0.0f);
+                        } else {
+                            state->mediaEngine->SetVolume(frac);
+                        }
+                        state->draggingVolume = true;
+                        SetCapture(hwnd);
                     }
                     InvalidateRect(hwnd, nullptr, TRUE);
                     return 0;
@@ -11542,6 +11565,11 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                 ReleaseCapture();
                 return 0;
             }
+            if (state && state->draggingVolume) {
+                state->draggingVolume = false;
+                ReleaseCapture();
+                return 0;
+            }
             break;
         case WM_CAPTURECHANGED:
             if (state && state->draggingSplitter &&
@@ -11643,6 +11671,24 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
                     state->dragStartOffsetX + (x - state->dragStart.x);
                 state->mediaOffsetY =
                     state->dragStartOffsetY + (y - state->dragStart.y);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (state->draggingVolume) {
+                UINT dpi = GetDpiForWindowSafe(hwnd);
+                int labelW = Scale(24, dpi);
+                int trackRight = state->mediaVolumeRect.right - labelW;
+                int trackW = std::max(1, trackRight - state->mediaVolumeRect.left);
+                float frac = static_cast<float>(x - state->mediaVolumeRect.left) /
+                             static_cast<float>(trackW);
+                frac = std::max(0.0f, std::min(1.0f, frac));
+                state->mediaEngineVolume = frac;
+                state->mediaEngineMuted = frac <= 0.01f;
+                if (state->mediaEngineMuted) {
+                    state->mediaEngine->SetVolume(0.0f);
+                } else {
+                    state->mediaEngine->SetVolume(frac);
+                }
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -11911,6 +11957,62 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT message, WPARAM wParam,
             }
             break;
         case WM_KEYDOWN:
+            if (state && state->mediaEngineActive) {
+                if (wParam == VK_SPACE) {
+                    if (state->mediaEnginePlaying) {
+                        state->mediaEngine->Pause();
+                    } else {
+                        state->mediaEngine->Play();
+                    }
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    return 0;
+                }
+                if (wParam == VK_LEFT) {
+                    if (state->mediaEngineDuration > 0.0) {
+                        double t = std::max(0.0, state->mediaEnginePosition - 5.0);
+                        state->mediaEngine->SetCurrentTime(t);
+                        state->mediaEnginePosition = t;
+                        InvalidateRect(hwnd, nullptr, TRUE);
+                    }
+                    return 0;
+                }
+                if (wParam == VK_RIGHT) {
+                    if (state->mediaEngineDuration > 0.0) {
+                        double t = std::min(state->mediaEngineDuration,
+                                            state->mediaEnginePosition + 5.0);
+                        state->mediaEngine->SetCurrentTime(t);
+                        state->mediaEnginePosition = t;
+                        InvalidateRect(hwnd, nullptr, TRUE);
+                    }
+                    return 0;
+                }
+                if (wParam == VK_UP) {
+                    state->mediaEngineVolume = std::min(1.0f, state->mediaEngineVolume + 0.05f);
+                    if (!state->mediaEngineMuted) {
+                        state->mediaEngine->SetVolume(state->mediaEngineVolume);
+                    }
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    return 0;
+                }
+                if (wParam == VK_DOWN) {
+                    state->mediaEngineVolume = std::max(0.0f, state->mediaEngineVolume - 0.05f);
+                    if (!state->mediaEngineMuted) {
+                        state->mediaEngine->SetVolume(state->mediaEngineVolume);
+                    }
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    return 0;
+                }
+                if (wParam == 'M') {
+                    state->mediaEngineMuted = !state->mediaEngineMuted;
+                    if (state->mediaEngineMuted) {
+                        state->mediaEngine->SetVolume(0.0f);
+                    } else {
+                        state->mediaEngine->SetVolume(state->mediaEngineVolume);
+                    }
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    return 0;
+                }
+            }
             if (state && (wParam == VK_ESCAPE || wParam == VK_SPACE)) {
                 CloseState(state);
                 return 0;
